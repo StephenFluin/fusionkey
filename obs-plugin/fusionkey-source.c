@@ -41,6 +41,7 @@ struct fk_source {
 	/* keyer process management (guarded by name_lock) */
 	bool auto_start;
 	char device[128];
+	char mode[16];
 	char command[512];
 	bool keyer_config_changed;
 	volatile bool shown;
@@ -94,10 +95,11 @@ static void fk_stop_keyer(struct fk_source *s)
 
 static void fk_start_keyer(struct fk_source *s, const char *name)
 {
-	char command[512], device[128];
+	char command[512], device[128], mode[16];
 	pthread_mutex_lock(&s->name_lock);
 	snprintf(command, sizeof(command), "%s", s->command);
 	snprintf(device, sizeof(device), "%s", s->device);
+	snprintf(mode, sizeof(mode), "%s", s->mode);
 	pthread_mutex_unlock(&s->name_lock);
 
 	if (access(command, X_OK) != 0) {
@@ -134,7 +136,7 @@ static void fk_start_keyer(struct fk_source *s, const char *name)
 			dup2(nul, STDIN_FILENO);
 			close(nul);
 		}
-		execl(command, command, "--device", device, "--name", name, (char *)NULL);
+		execl(command, command, "--device", device, "--name", name, "--mode", mode, (char *)NULL);
 		_exit(127);
 	}
 	setpgid(pid, pid);
@@ -361,10 +363,14 @@ static void fk_update(void *data, obs_data_t *settings)
 		dev = "/dev/video0";
 	if (!cmd || !*cmd)
 		cmd = def_cmd;
-	if (strcmp(s->device, dev) != 0 || strcmp(s->command, cmd) != 0)
+	const char *mode = obs_data_get_string(settings, "mode");
+	if (!mode || (strcmp(mode, "1080p60") != 0 && strcmp(mode, "4k30") != 0))
+		mode = "1080p60";
+	if (strcmp(s->device, dev) != 0 || strcmp(s->command, cmd) != 0 || strcmp(s->mode, mode) != 0)
 		s->keyer_config_changed = true;
 	snprintf(s->device, sizeof(s->device), "%s", dev);
 	snprintf(s->command, sizeof(s->command), "%s", cmd);
+	snprintf(s->mode, sizeof(s->mode), "%s", mode);
 	s->auto_start = obs_data_get_bool(settings, "auto_start");
 	pthread_mutex_unlock(&s->name_lock);
 }
@@ -387,6 +393,10 @@ static void *fk_create(obs_data_t *settings, obs_source_t *source)
 	struct fk_source *s = bzalloc(sizeof(*s));
 	s->source = source;
 	s->fd = -1;
+	/* Show each frame as soon as it arrives. OBS otherwise buffers async
+	 * video against its timestamps, which delays the picture against the
+	 * microphone. The keyer already only ever sends the newest frame. */
+	obs_source_set_async_unbuffered(source, true);
 	pthread_mutex_init(&s->name_lock, NULL);
 	fk_update(s, settings);
 	s->running = true;
@@ -414,6 +424,7 @@ static void fk_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "auto_start", true);
 	obs_data_set_default_bool(settings, "passthrough", false);
 	obs_data_set_default_string(settings, "device", "/dev/video0");
+	obs_data_set_default_string(settings, "mode", "1080p60");
 	char cmd[512];
 	fk_default_command(cmd, sizeof(cmd));
 	obs_data_set_default_string(settings, "command", cmd);
@@ -443,6 +454,10 @@ static obs_properties_t *fk_properties(void *unused)
 		snprintf(item, sizeof(item), "%s (%s)", path, label[0] ? label : "camera");
 		obs_property_list_add_string(dev, item, path);
 	}
+	obs_property_t *mode = obs_properties_add_list(props, "mode", "Resolution", OBS_COMBO_TYPE_LIST,
+						       OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(mode, "1920x1080, 60 fps", "1080p60");
+	obs_property_list_add_string(mode, "3840x2160, 30 fps (camera sends NV12)", "4k30");
 	obs_properties_add_path(props, "command", "Keyer program", OBS_PATH_FILE, NULL, NULL);
 	obs_properties_add_text(props, "shm_name", "Keyer channel name", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(props, "help",

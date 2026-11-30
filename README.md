@@ -64,6 +64,10 @@ To run the keyer by hand instead, untick **Start the keyer automatically** and r
 fusionkey --device /dev/video0
 ```
 
+**Resolution:** the source's **Resolution** setting picks 1920x1080 at 60 fps or 3840x2160 at 30 fps. For 4K, the keyer asks the camera for NV12, which most capture cards only offer at 30 fps uncompressed, and scales its internal sizes so the look matches 1080p. Measured on an RTX 5090: about 5 ms per frame at 1080p and about 17 ms at 4K. On the command line, use `fusionkey --mode 4k30`.
+
+Frames are shown as soon as they arrive (OBS's async buffering is off), and the keyer logs its own frame-in to frame-out time, about 5.5 ms at 1080p.
+
 **Tip:** lock your camera's exposure and white balance. Auto exposure changes the screen's colour from frame to frame, and the screen model then has to keep catching up.
 
 ## Comparing against your current setup

@@ -31,27 +31,44 @@ def _die_with_parent():
 
 
 class FrameSource:
-    """Reads raw BGR frames from ffmpeg in a thread, keeping only the newest."""
+    """Reads raw NV12 frames from ffmpeg in a thread, keeping only the newest.
+
+    NV12 (4:2:0) is half the size of BGR, which matters at 4K (12 MB vs 25 MB a
+    frame); it's converted to colour on the GPU. Each frame carries the
+    monotonic time its last byte arrived, for latency stats.
+    """
 
     def __init__(self, args):
         w, h = args.width, args.height
         self.w, self.h = w, h
+        # BT.709, limited range, both when the camera sends NV12 and when ffmpeg converts.
+        to709 = f"scale={w}:{h}:out_color_matrix=bt709:out_range=tv"
         if args.input:
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1",
-                   "-i", str(args.input), "-vf", f"scale={w}:{h}"]
+                   "-i", str(args.input), "-vf", to709]
         else:
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
-                   "-video_size", f"{w}x{h}", "-framerate", str(args.fps), "-i", args.device]
-        cmd += ["-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2"]
+            if args.camera_format:
+                cmd += ["-input_format", args.camera_format]
+            cmd += ["-video_size", f"{w}x{h}", "-framerate", str(args.fps), "-i", args.device]
+            if args.camera_format != "nv12":
+                cmd += ["-vf", to709]
+        # NV12 only when the camera itself sends 4:2:0 (4K); otherwise keep full
+        # chroma (BGR) so the colour key has every pixel's colour at 1080p.
+        self.fmt = "nv12" if args.camera_format == "nv12" else "bgr24"
+        if self.fmt == "bgr24" and "-vf" in cmd:
+            cmd[cmd.index("-vf") + 1] = f"scale={w}:{h}"
+        cmd += ["-an", "-f", "rawvideo", "-pix_fmt", self.fmt, "-"]
         cmd.insert(1, "-nostdin")
         # Own session: Ctrl+C goes to us only, and we stop ffmpeg cleanly.
         # PDEATHSIG: if we're killed outright, the kernel stops ffmpeg too, so
         # the camera is never left held by an orphan.
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, start_new_session=True,
                                      preexec_fn=_die_with_parent)
-        self.size = w * h * 3
+        self.size = w * h * 3 // 2 if self.fmt == "nv12" else w * h * 3
         self.cond = threading.Condition()
         self.frame: np.ndarray | None = None
+        self.frame_t = 0
         self.count = 0
         self.dropped = 0
         self.alive = True
@@ -63,7 +80,8 @@ class FrameSource:
         while self.alive:
             # Read straight into a fresh array: os.readv releases the GIL, and
             # there's no extra copy competing with the keyer for the interpreter.
-            arr = np.empty((self.h, self.w, 3), np.uint8)
+            arr = (np.empty((self.h * 3 // 2, self.w), np.uint8) if self.fmt == "nv12"
+                   else np.empty((self.h, self.w, 3), np.uint8))
             view = memoryview(arr).cast("B")
             got = 0
             while got < self.size:
@@ -74,19 +92,20 @@ class FrameSource:
                         self.cond.notify_all()
                     return
                 got += n
+            t = time.monotonic_ns()
             with self.cond:
                 if self.frame is not None:
                     self.dropped += 1
-                self.frame = arr
+                self.frame, self.frame_t = arr, t
                 self.count += 1
                 self.cond.notify_all()
 
-    def get(self, timeout=0.25) -> np.ndarray | None:
+    def get(self, timeout=0.25) -> tuple[np.ndarray | None, int]:
         with self.cond:
             if self.frame is None:
                 self.cond.wait(timeout)
             f, self.frame = self.frame, None
-            return f
+            return f, self.frame_t
 
     def close(self):
         self.alive = False
@@ -95,6 +114,20 @@ class FrameSource:
             self.proc.wait(2)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+
+
+@torch.no_grad()
+def nv12_to_bgr(buf: torch.Tensor, h: int, w: int) -> torch.Tensor:
+    """NV12 (uint8, (h*3/2) x w, on GPU), BT.709 limited range -> BGR uint8 HxWx3."""
+    y = (buf[:h].float() - 16) * (255 / 219)
+    uv = buf[h:].view(h // 2, w // 2, 2).float().permute(2, 0, 1)[None]
+    uv = torch.nn.functional.interpolate(uv, scale_factor=2, mode="bilinear", align_corners=False)[0]
+    u = (uv[0] - 128) * (255 / 224)
+    v = (uv[1] - 128) * (255 / 224)
+    r = y + 1.5748 * v
+    g = y - 0.1873 * u - 0.4681 * v
+    b = y + 1.8556 * u
+    return torch.stack([b, g, r], -1).clamp(0, 255).round().byte()
 
 
 @torch.no_grad()
@@ -153,9 +186,19 @@ def main():
     ap.add_argument("--snapshot", type=Path, help="write a PNG of the keyed output every 5 s (debugging)")
     ap.add_argument("--passthrough", action="store_true",
                     help="start with keying off (raw camera, opaque); /dev/shm/<name>.control overrides it")
+    ap.add_argument("--camera-format", default=None,
+                    help="V4L2 pixel format to request (default: nv12 at 4K, the camera's default otherwise)")
+    ap.add_argument("--mode", choices=["1080p60", "4k30"],
+                    help="shortcut for --width/--height/--fps (4k30 also selects NV12 from the camera)")
     a = ap.parse_args()
+    if a.mode == "4k30":
+        a.width, a.height, a.fps = 3840, 2160, 30
+    elif a.mode == "1080p60":
+        a.width, a.height, a.fps = 1920, 1080, 60
+    if a.camera_format is None and a.width >= 2560:
+        a.camera_format = "nv12"  # 4K raw is only offered as NV12/YU12 at 30 fps
 
-    keyer = FusionKeyer(params=Params())
+    keyer = FusionKeyer(params=Params().for_height(a.height))
     out = ShmWriter(a.width, a.height, a.name)
     src = FrameSource(a)
     pinned = torch.empty((a.height, a.width, 4), dtype=torch.uint8).pin_memory()
@@ -165,15 +208,15 @@ def main():
 
     control = Control(a.name, a.passthrough)
     control.poll()
-    raw_bgra = np.empty((a.height, a.width, 4), np.uint8)
-    print(f"FusionKey: {'file ' + str(a.input) if a.input else a.device} -> /dev/shm/{a.name}"
-          f"{' (passthrough)' if control.passthrough else ''}. Ctrl+C to stop.")
-    n, t_proc, t_last = 0, 0.0, time.monotonic()
+    opaque = torch.full((a.height, a.width, 1), 255, dtype=torch.uint8, device="cuda")
+    print(f"FusionKey: {'file ' + str(a.input) if a.input else a.device} {a.width}x{a.height}@{a.fps} "
+          f"-> /dev/shm/{a.name}{' (passthrough)' if control.passthrough else ''}. Ctrl+C to stop.")
+    n, t_proc, t_lat, t_last = 0, 0.0, 0.0, time.monotonic()
     last_snap = 0.0
     try:
         while not stop.is_set():
-            frame = src.get()
-            if frame is None:
+            nv12, t_cap = src.get()
+            if nv12 is None:
                 if not src.alive:
                     print("source ended or camera unavailable (is OBS or another app using it?)")
                     break
@@ -183,16 +226,18 @@ def main():
                 if not control.passthrough:
                     keyer.reset()  # stale screen model / RVM state from before the pause
             t0 = time.perf_counter()
+            raw = torch.from_numpy(nv12).cuda(non_blocking=True)
+            bgr = nv12_to_bgr(raw, a.height, a.width) if src.fmt == "nv12" else raw
             if control.passthrough:
-                cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA, dst=raw_bgra)  # alpha = 255
-                result = raw_bgra
+                pinned.copy_(torch.cat([bgr, opaque], -1), non_blocking=True)  # alpha = 255
             else:
-                fgp, alpha = keyer(frame)
+                fgp, alpha = keyer(bgr)
                 pinned.copy_(to_bgra(fgp, alpha), non_blocking=True)
-                torch.cuda.current_stream().synchronize()
-                result = pinned.numpy()
+            torch.cuda.current_stream().synchronize()
+            result = pinned.numpy()
             out.write(result, time.monotonic_ns())
             t_proc += time.perf_counter() - t0
+            t_lat += (time.monotonic_ns() - t_cap) / 1e6
             n += 1
             now = time.monotonic()
             if a.snapshot and now - last_snap > 5:
@@ -200,8 +245,9 @@ def main():
                 last_snap = now
             if now - t_last >= 5:
                 print(f"{n / (now - t_last):5.1f} fps  {t_proc / max(n, 1) * 1000:4.1f} ms/frame  "
+                      f"{t_lat / max(n, 1):5.1f} ms frame-in to frame-out  "
                       f"camera dropped {src.dropped}", flush=True)
-                n, t_proc, t_last = 0, 0.0, now
+                n, t_proc, t_lat, t_last = 0, 0.0, 0.0, now
                 src.dropped = 0
     finally:
         src.close()

@@ -45,6 +45,20 @@ class Params:
     edge_lum: float = 1.0          # restore brightness lost when unmixing (fixes dark rims)
     green_min: float = 0.04         # min (G - max(R,B)) for a pixel to count as screen
 
+    def for_height(self, height: int) -> "Params":
+        """The defaults are tuned for 1080p. Scale everything measured in pixels so
+        4K gets the same look and RVM / the screen model work at the same internal
+        size (so 4K costs about the same on the GPU, apart from full-res colour work)."""
+        from dataclasses import replace
+        f = height / 1080
+        if abs(f - 1) < 1e-6:
+            return self
+        return replace(self,
+                       downsample_ratio=self.downsample_ratio / f,
+                       model_scale=max(1, round(self.model_scale * f)),
+                       core_px=round(self.core_px * f), near_px=round(self.near_px * f),
+                       spill_px=round(self.spill_px * f), soft_px=self.soft_px * f)
+
 
 class RVM:
     """RVM MobileNetV3 through ONNX Runtime CUDA, with recurrent state."""

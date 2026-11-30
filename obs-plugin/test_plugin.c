@@ -15,6 +15,12 @@ static int blanks;
 static int first_b = -1, gaps;
 static int prev_b = -1;
 
+void __wrap_obs_source_set_async_unbuffered(obs_source_t *source, bool unbuffered)
+{
+	(void)source;
+	(void)unbuffered;
+}
+
 void __wrap_obs_source_output_video(obs_source_t *source, const struct obs_source_frame *frame)
 {
 	(void)source;
