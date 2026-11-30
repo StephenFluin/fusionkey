@@ -39,6 +39,8 @@ class Params:
     screen_ema: float = 0.15        # screen model update rate where visible
     despill: float = 1.0            # band-only despill strength
     triangulate: bool = False       # experimental: key against local foreground colour (motion blur)
+    keep_objects: bool = False      # experimental: keep non-green objects in front of the screen (props)
+    extent_decay: float = 0.0005    # per-frame fall of the screen-extent memory used by keep_objects (~30 s)
     motion_relax: float = 0.0       # experimental: relax the solid core where moving and RVM is unsure
     despill_mode: str = "screen"    # "screen" (screen-direction vs interior) or "limit" (G <= max(R,B))
     spill_margin: float = 0.01      # chroma excess over the interior tolerated before despill
@@ -182,6 +184,7 @@ class FusionKeyer:
         self.presence = None
         self.backg = None
         self.prev_s = None
+        self.extent = None
 
     @torch.no_grad()
     def __call__(self, bgr: np.ndarray | torch.Tensor):
@@ -219,14 +222,20 @@ class FusionKeyer:
         # Whole-background model (wall or anything static), used to unmix
         # edges and motion blur where there's no screen behind them.
         backg, _ = push_pull(img_s, bg_any)
+        # Screen extent memory (for keep_objects): where screen has been seen
+        # directly. Rises at once, falls very slowly, so a prop or a person in
+        # front of the screen doesn't erase it; a permanent wall stays 0.
+        seen = _blur(is_screen * bg_any, 1.0)
         if self.screen is None:
             self.screen, self.presence, self.backg = filled, pres, backg
+            self.extent = seen
         else:
             self.backg = self.backg + p.screen_ema * _blur(bg_any, 2.0).clamp(0, 1) * (backg - self.backg)
             k = p.screen_ema * _blur(conf, 2.0).clamp(0, 1)
             self.screen = self.screen + k * (filled - self.screen)
             kp = p.screen_ema * _blur(bg_any, 2.0).clamp(0, 1)
             self.presence = self.presence + kp * (pres - self.presence)
+            self.extent = torch.maximum(seen, self.extent * (1 - p.extent_decay))
         S = F.interpolate(self.screen, size=(H, W), mode="bilinear", align_corners=False)
         Bg = F.interpolate(self.backg, size=(H, W), mode="bilinear", align_corners=False)
         P_s = ((self.presence - 0.3) / 0.5).clamp(0, 1)
@@ -273,7 +282,17 @@ class FusionKeyer:
         core_soft = F.interpolate(_blur(core, soft), size=(H, W), mode="bilinear", align_corners=False)
         near_soft = F.interpolate(_blur(near, soft), size=(H, W), mode="bilinear", align_corners=False)
         pha_solid = ((pha - p.pha_solid) / (1 - p.pha_solid)).clamp(0, 1)
-        alpha = torch.minimum(torch.maximum(torch.maximum(ck, core_soft), pha_solid), near_soft)
+        # Outer limit: normally "near the person" (RVM only finds people). Where
+        # there's clearly a green screen behind, the colour key is trustworthy on
+        # its own, so let it keep props too (a clapperboard, a product held up).
+        limit = near_soft
+        if p.keep_objects:
+            # Screen extent closed a little (fills thin gaps like tape seams) so
+            # the colour key decides wherever screen has recently been seen.
+            ext = _erode(_dilate((self.extent > 0.5).float(), 3), 3)
+            ext = F.interpolate(_blur(ext, 1.5), size=(H, W), mode="bilinear", align_corners=False)
+            limit = torch.maximum(limit, ext)
+        alpha = torch.minimum(torch.maximum(torch.maximum(ck, core_soft), pha_solid), limit)
 
         # 6. Unmix against the local screen (removes screen colour mixed into
         #    edge pixels), then a G <= max(R,B) limit despill for bounce spill
