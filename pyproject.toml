@@ -17,3 +17,10 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch" }
+
+[project.scripts]
+fusionkey = "fusionkey.live:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
