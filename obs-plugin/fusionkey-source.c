@@ -15,7 +15,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <linux/videodev2.h>
+#include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -71,6 +74,23 @@ static void fk_default_command(char *out, size_t n)
 	snprintf(out, n, "%s/.local/bin/fusionkey", home ? home : "");
 }
 
+static void *fk_reap_keyer(void *arg)
+{
+	pid_t pid = (pid_t)(intptr_t)arg;
+	os_set_thread_name("fusionkey-reaper");
+	for (int i = 0; i < 100; i++) { /* up to 5 s */
+		if (waitpid(pid, NULL, WNOHANG) == pid) {
+			blog_fk(LOG_INFO, "keyer stopped");
+			return NULL;
+		}
+		os_sleep_ms(50);
+	}
+	kill(-pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	blog_fk(LOG_WARNING, "keyer did not stop in time; killed");
+	return NULL;
+}
+
 static void fk_stop_keyer(struct fk_source *s)
 {
 	if (s->keyer_pid <= 0)
@@ -79,18 +99,14 @@ static void fk_stop_keyer(struct fk_source *s)
 	/* The keyer runs in its own process group; signal the whole group so its
 	 * ffmpeg camera reader goes too. */
 	kill(-pid, SIGTERM);
-	for (int i = 0; i < 100; i++) { /* up to 5 s */
-		if (waitpid(pid, NULL, WNOHANG) == pid) {
-			s->keyer_pid = 0;
-			blog_fk(LOG_INFO, "keyer stopped");
-			return;
-		}
-		os_sleep_ms(50);
-	}
-	kill(-pid, SIGKILL);
-	waitpid(pid, NULL, 0);
 	s->keyer_pid = 0;
-	blog_fk(LOG_WARNING, "keyer did not stop in time; killed");
+	/* Reap in the background so removing the source or quitting OBS never
+	 * waits on the keyer (it can take a few seconds to release the GPU). */
+	pthread_t reaper;
+	if (pthread_create(&reaper, NULL, fk_reap_keyer, (void *)(intptr_t)pid) == 0)
+		pthread_detach(reaper);
+	else
+		kill(-pid, SIGKILL);
 }
 
 static void fk_start_keyer(struct fk_source *s, const char *name)
@@ -430,6 +446,24 @@ static void fk_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "command", cmd);
 }
 
+/* Only list nodes that can capture video (UVC devices also expose metadata
+ * nodes, which can't). QUERYCAP doesn't disturb a camera that's streaming. */
+static bool fk_can_capture(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_NONBLOCK);
+	if (fd < 0)
+		return true; /* can't tell (permissions): keep it listed */
+	struct v4l2_capability cap;
+	memset(&cap, 0, sizeof(cap));
+	bool ok = true;
+	if (ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+		uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+		ok = (caps & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE)) != 0;
+	}
+	close(fd);
+	return ok;
+}
+
 static obs_properties_t *fk_properties(void *unused)
 {
 	UNUSED_PARAMETER(unused);
@@ -441,7 +475,7 @@ static obs_properties_t *fk_properties(void *unused)
 	for (int i = 0; i < 16; i++) {
 		char path[32], namefile[96], label[160] = "";
 		snprintf(path, sizeof(path), "/dev/video%d", i);
-		if (access(path, F_OK) != 0)
+		if (access(path, F_OK) != 0 || !fk_can_capture(path))
 			continue;
 		snprintf(namefile, sizeof(namefile), "/sys/class/video4linux/video%d/name", i);
 		FILE *f = fopen(namefile, "r");

@@ -10,8 +10,13 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
 DEPS="$ROOT/.deps"
-LIBOBS="$(ls /usr/lib/x86_64-linux-gnu/libobs.so.0 2>/dev/null || true)"
-[[ -n "$LIBOBS" ]] || { echo "libobs.so.0 not found; is OBS installed?" >&2; exit 1; }
+# Find the system libobs: ldconfig first, then the usual Debian/Fedora/Arch paths.
+LIBOBS="$( (ldconfig -p 2>/dev/null | awk '/libobs\.so\.0 /{print $NF; exit}') || true)"
+for c in /usr/lib/x86_64-linux-gnu/libobs.so.0 /usr/lib64/libobs.so.0 /usr/lib/libobs.so.0 /usr/local/lib/libobs.so.0; do
+    [[ -n "$LIBOBS" ]] && break
+    [[ -e "$c" ]] && LIBOBS="$c"
+done
+[[ -n "$LIBOBS" ]] || { echo "libobs.so.0 not found; is a native (non-Flatpak) OBS installed?" >&2; exit 1; }
 
 OBS_VERSION="$(obs --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
 OBS_VERSION="${OBS_VERSION:-32.1.0}"

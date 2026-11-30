@@ -62,9 +62,14 @@ int main(int argc, char **argv)
 	printf("shown again: new keyer pid %d alive=%d\n", pid2, alive(pid2));
 	ok &= alive(pid2);
 
+	uint64_t t0 = os_gettime_ns();
 	fk_destroy(s);
-	os_sleep_ms(300);
-	printf("after destroy: keyer alive=%d (expect 0)\n", alive(pid2));
+	double destroy_ms = (os_gettime_ns() - t0) / 1e6;
+	printf("destroy returned in %.0f ms (expect < 200: stopping is asynchronous)\n", destroy_ms);
+	ok &= destroy_ms < 200;
+	for (int i = 0; i < 120 && alive(pid2); i++)
+		os_sleep_ms(50);
+	printf("after destroy: keyer alive=%d (expect 0 within 6 s)\n", alive(pid2));
 	ok &= !alive(pid2);
 	obs_data_release(settings);
 	printf(ok ? "PASS\n" : "FAIL\n");
