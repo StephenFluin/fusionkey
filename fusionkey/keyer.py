@@ -38,6 +38,8 @@ class Params:
     key_white: float = 0.80
     screen_ema: float = 0.15        # screen model update rate where visible
     despill: float = 1.0            # band-only despill strength
+    triangulate: bool = False       # experimental: key against local foreground colour (motion blur)
+    motion_relax: float = 0.0       # experimental: relax the solid core where moving and RVM is unsure
     despill_mode: str = "screen"    # "screen" (screen-direction vs interior) or "limit" (G <= max(R,B))
     spill_margin: float = 0.01      # chroma excess over the interior tolerated before despill
     edge_lum: float = 1.0          # restore brightness lost when unmixing (fixes dark rims)
@@ -157,14 +159,15 @@ class FusionKeyer:
         self.device = torch.device(device)
         self.p = params or Params()
         self.rvm = RVM(self.device)
-        self.screen: torch.Tensor | None = None  # 1x3xhxw at model scale
         self.debug: dict[str, torch.Tensor] = {}
+        self.reset()
 
     def reset(self):
         self.rvm.reset()
-        self.screen = None
+        self.screen: torch.Tensor | None = None  # 1x3xhxw at model scale
         self.presence = None
         self.backg = None
+        self.prev_s = None
 
     @torch.no_grad()
     def __call__(self, bgr: np.ndarray | torch.Tensor):
@@ -212,8 +215,8 @@ class FusionKeyer:
             self.presence = self.presence + kp * (pres - self.presence)
         S = F.interpolate(self.screen, size=(H, W), mode="bilinear", align_corners=False)
         Bg = F.interpolate(self.backg, size=(H, W), mode="bilinear", align_corners=False)
-        P = F.interpolate(((self.presence - 0.3) / 0.5).clamp(0, 1), size=(H, W), mode="bilinear",
-                          align_corners=False)
+        P_s = ((self.presence - 0.3) / 0.5).clamp(0, 1)
+        P = F.interpolate(P_s, size=(H, W), mode="bilinear", align_corners=False)
 
         # 4. Colour-difference key against the local screen colour (full res)
         R, G, B = img[:, 0:1], img[:, 1:2], img[:, 2:3]
@@ -221,11 +224,38 @@ class FusionKeyer:
         d_scr = (S[:, 1:2] - torch.maximum(S[:, 0:1], S[:, 2:3])).clamp_min(0.03)
         ck = 1 - d_px / d_scr
         ck = ((ck - p.key_black) / (p.key_white - p.key_black)).clamp(0, 1)
+        # Triangulation against the local foreground colour: a motion-blurred
+        # hand is a mix of skin and screen, and with a yellow-green screen the
+        # mix keeps R >= G, so the difference key above calls it solid. Estimate
+        # the person's own colour from the solid interior nearby and measure
+        # where each pixel sits on the line foreground -> screen.
+        if p.triangulate:
+            fg_w = _erode(fg, max(1, p.core_px // s))
+            fg_col, _ = push_pull(img_s, fg_w)
+            Fl = F.interpolate(_blur(fg_col, 1.5), size=(H, W), mode="bilinear", align_corners=False)
+            v = S - Fl
+            vv = (v * v).sum(1, keepdim=True)
+            t = ((img - Fl) * v).sum(1, keepdim=True) / vv.clamp_min(1e-4)
+            tri = 1 - ((t - p.key_black) / (p.key_white - p.key_black)).clamp(0, 1)
+            # only where foreground and screen colours are clearly different
+            trust = ((vv.sqrt() - 0.08) / 0.08).clamp(0, 1)
+            ck = torch.minimum(ck, tri * trust + ck * (1 - trust))
         # Where there's no screen behind the edge, trust the AI matte instead.
         ck = P * ck + (1 - P) * pha
 
         # 5. Fuse: solid core and confident RVM pixels are 1, outside near is 0
         soft = p.soft_px / s
+        # Motion blur: a fast hand is partly see-through, and RVM calls it
+        # 50-90% person, so the eroded "solid core" would force it opaque and
+        # keep the screen's green in it. Where the image is moving AND RVM is
+        # unsure, let the colour key decide instead. Still or confidently-solid
+        # areas (a teal shirt) keep the core.
+        if self.prev_s is not None and p.motion_relax > 0:
+            diff = (img_s - self.prev_s).abs().amax(1, keepdim=True)
+            motion = _blur(_dilate(((diff - 0.03) / 0.05).clamp(0, 1), 2), 2.0).clamp(0, 1)
+            unsure = 1 - ((pha_s - 0.92) / 0.06).clamp(0, 1)
+            core = core * (1 - p.motion_relax * motion * unsure * P_s)
+        self.prev_s = img_s
         core_soft = F.interpolate(_blur(core, soft), size=(H, W), mode="bilinear", align_corners=False)
         near_soft = F.interpolate(_blur(near, soft), size=(H, W), mode="bilinear", align_corners=False)
         pha_solid = ((pha - p.pha_solid) / (1 - p.pha_solid)).clamp(0, 1)
