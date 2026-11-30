@@ -162,6 +162,7 @@ class FusionKeyer:
         self.rvm.reset()
         self.screen = None
         self.presence = None
+        self.backg = None
 
     @torch.no_grad()
     def __call__(self, bgr: np.ndarray | torch.Tensor):
@@ -196,14 +197,19 @@ class FusionKeyer:
         # filled in behind the person from the surroundings.
         pres, _ = push_pull(is_screen, bg_any)
         pres = _blur(pres, 3.0)
+        # Whole-background model (wall or anything static), used to unmix
+        # edges and motion blur where there's no screen behind them.
+        backg, _ = push_pull(img_s, bg_any)
         if self.screen is None:
-            self.screen, self.presence = filled, pres
+            self.screen, self.presence, self.backg = filled, pres, backg
         else:
+            self.backg = self.backg + p.screen_ema * _blur(bg_any, 2.0).clamp(0, 1) * (backg - self.backg)
             k = p.screen_ema * _blur(conf, 2.0).clamp(0, 1)
             self.screen = self.screen + k * (filled - self.screen)
             kp = p.screen_ema * _blur(bg_any, 2.0).clamp(0, 1)
             self.presence = self.presence + kp * (pres - self.presence)
         S = F.interpolate(self.screen, size=(H, W), mode="bilinear", align_corners=False)
+        Bg = F.interpolate(self.backg, size=(H, W), mode="bilinear", align_corners=False)
         P = F.interpolate(((self.presence - 0.3) / 0.5).clamp(0, 1), size=(H, W), mode="bilinear",
                           align_corners=False)
 
@@ -228,8 +234,9 @@ class FusionKeyer:
         #    that fades out with distance from the outline, so clothing deep
         #    inside the silhouette keeps its colour. Removed green comes back
         #    as neutral brightness so hair doesn't darken.
-        # (without a screen, plain premultiply: there's no screen colour to remove)
-        fgp = (img * alpha * (1 - P) + (img - (1 - alpha) * S) * P).clamp_min(0)
+        # (without a screen, unmix against the general background model instead,
+        # so motion-blurred hands over a wall don't carry the wall's colour)
+        fgp = ((img - (1 - alpha) * Bg) * (1 - P) + (img - (1 - alpha) * S) * P).clamp_min(0)
         # The screen estimate is often a little too bright right next to the
         # body (contact shadow), which over-subtracts and leaves a dark rim.
         # Keep at least the brightness a plain premultiply would give.
