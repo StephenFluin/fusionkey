@@ -161,6 +161,7 @@ class FusionKeyer:
     def reset(self):
         self.rvm.reset()
         self.screen = None
+        self.presence = None
 
     @torch.no_grad()
     def __call__(self, bgr: np.ndarray | torch.Tensor):
@@ -186,14 +187,25 @@ class FusionKeyer:
         img_s = F.interpolate(img, size=(h, w), mode="area")
         r, g, b = img_s[:, 0:1], img_s[:, 1:2], img_s[:, 2:3]
         greenness = g - torch.maximum(r, b)
-        bg_w = (1 - _dilate((pha_s > 0.02).float(), max(1, 6 // s))) * (greenness > p.green_min).float()
+        bg_any = 1 - _dilate((pha_s > 0.02).float(), max(1, 6 // s))
+        is_screen = (greenness > p.green_min).float()
+        bg_w = bg_any * is_screen
         filled, conf = push_pull(img_s, bg_w)
+        # Screen presence: what fraction of the nearby background is screen.
+        # 1 in front of a green screen, 0 with no screen or over a bare wall,
+        # filled in behind the person from the surroundings.
+        pres, _ = push_pull(is_screen, bg_any)
+        pres = _blur(pres, 3.0)
         if self.screen is None:
-            self.screen = filled
+            self.screen, self.presence = filled, pres
         else:
             k = p.screen_ema * _blur(conf, 2.0).clamp(0, 1)
             self.screen = self.screen + k * (filled - self.screen)
+            kp = p.screen_ema * _blur(bg_any, 2.0).clamp(0, 1)
+            self.presence = self.presence + kp * (pres - self.presence)
         S = F.interpolate(self.screen, size=(H, W), mode="bilinear", align_corners=False)
+        P = F.interpolate(((self.presence - 0.3) / 0.5).clamp(0, 1), size=(H, W), mode="bilinear",
+                          align_corners=False)
 
         # 4. Colour-difference key against the local screen colour (full res)
         R, G, B = img[:, 0:1], img[:, 1:2], img[:, 2:3]
@@ -201,6 +213,8 @@ class FusionKeyer:
         d_scr = (S[:, 1:2] - torch.maximum(S[:, 0:1], S[:, 2:3])).clamp_min(0.03)
         ck = 1 - d_px / d_scr
         ck = ((ck - p.key_black) / (p.key_white - p.key_black)).clamp(0, 1)
+        # Where there's no screen behind the edge, trust the AI matte instead.
+        ck = P * ck + (1 - P) * pha
 
         # 5. Fuse: solid core and confident RVM pixels are 1, outside near is 0
         soft = p.soft_px / s
@@ -214,7 +228,8 @@ class FusionKeyer:
         #    that fades out with distance from the outline, so clothing deep
         #    inside the silhouette keeps its colour. Removed green comes back
         #    as neutral brightness so hair doesn't darken.
-        fgp = (img - (1 - alpha) * S).clamp_min(0)  # premultiplied foreground
+        # (without a screen, plain premultiply: there's no screen colour to remove)
+        fgp = (img * alpha * (1 - P) + (img - (1 - alpha) * S) * P).clamp_min(0)
         # The screen estimate is often a little too bright right next to the
         # body (contact shadow), which over-subtracts and leaves a dark rim.
         # Keep at least the brightness a plain premultiply would give.
@@ -223,13 +238,13 @@ class FusionKeyer:
         lum_unmix = (fgp * lw).sum(1, keepdim=True)
         fgp = fgp + (lum_plain - lum_unmix).clamp_min(0) * p.edge_lum
         deep = _blur(_erode(fg, max(1, p.spill_px // s)), max(1.0, p.spill_px / s / 2))
-        spill_w = (1 - F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)) * p.despill
+        spill_w = (1 - F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)) * p.despill * P
         fr, fgg, fb = fgp[:, 0:1], fgp[:, 1:2], fgp[:, 2:3]
         removed = spill_w * (fgg - torch.maximum(fr, fb)).clamp_min(0)
         fgp = torch.cat([fr, fgg - removed, fb], 1) + removed * 0.3
         fgp = torch.minimum(fgp, alpha)  # keep premultiplied values valid
 
-        self.debug = dict(pha=pha, ck=ck, core=core_soft, near=near_soft, screen=S)
+        self.debug = dict(pha=pha, ck=ck, core=core_soft, near=near_soft, screen=S, presence=P)
         return fgp, alpha
 
 
