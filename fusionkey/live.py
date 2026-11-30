@@ -187,7 +187,7 @@ def main():
     ap.add_argument("--passthrough", action="store_true",
                     help="start with keying off (raw camera, opaque); /dev/shm/<name>.control overrides it")
     ap.add_argument("--camera-format", default=None,
-                    help="V4L2 pixel format to request (default: nv12 at 4K, the camera's default otherwise)")
+                    help="V4L2 pixel format to request (default: bgr24 = full-chroma BGR3 at 1080p, nv12 at 4K)")
     ap.add_argument("--mode", choices=["1080p60", "4k30"],
                     help="shortcut for --width/--height/--fps (4k30 also selects NV12 from the camera)")
     a = ap.parse_args()
@@ -195,8 +195,11 @@ def main():
         a.width, a.height, a.fps = 3840, 2160, 30
     elif a.mode == "1080p60":
         a.width, a.height, a.fps = 1920, 1080, 60
-    if a.camera_format is None and a.width >= 2560:
-        a.camera_format = "nv12"  # 4K raw is only offered as NV12/YU12 at 30 fps
+    if a.camera_format is None and not a.input:
+        # 4K raw is only offered as NV12/YU12 (4:2:0) at 30 fps. At 1080p ask for
+        # full-chroma BGR (4:4:4): the colour key works per pixel, and 4:2:0 or
+        # whatever the device happens to be set to blurs colour at hair edges.
+        a.camera_format = "nv12" if a.width >= 2560 else "bgr24"
 
     keyer = FusionKeyer(params=Params().for_height(a.height))
     out = ShmWriter(a.width, a.height, a.name)
