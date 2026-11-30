@@ -38,6 +38,7 @@ class Params:
     key_white: float = 0.80
     screen_ema: float = 0.15        # screen model update rate where visible
     despill: float = 1.0            # band-only despill strength
+    edge_lum: float = 1.0           # restore brightness lost when unmixing (fixes dark rims)
     green_min: float = 0.04         # min (G - max(R,B)) for a pixel to count as screen
 
 
@@ -191,6 +192,13 @@ class FusionKeyer:
         #    inside the silhouette keeps its colour. Removed green comes back
         #    as neutral brightness so hair doesn't darken.
         fgp = (img - (1 - alpha) * S).clamp_min(0)  # premultiplied foreground
+        # The screen estimate is often a little too bright right next to the
+        # body (contact shadow), which over-subtracts and leaves a dark rim.
+        # Keep at least the brightness a plain premultiply would give.
+        lw = torch.tensor([0.2126, 0.7152, 0.0722], device=img.device).view(1, 3, 1, 1)
+        lum_plain = (img * alpha * lw).sum(1, keepdim=True)
+        lum_unmix = (fgp * lw).sum(1, keepdim=True)
+        fgp = fgp + (lum_plain - lum_unmix).clamp_min(0) * p.edge_lum
         deep = _blur(_erode(fg, max(1, p.spill_px // s)), max(1.0, p.spill_px / s / 2))
         spill_w = (1 - F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)) * p.despill
         fr, fgg, fb = fgp[:, 0:1], fgp[:, 1:2], fgp[:, 2:3]
