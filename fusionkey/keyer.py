@@ -39,7 +39,13 @@ class Params:
     screen_ema: float = 0.15        # screen model update rate where visible
     despill: float = 1.0            # band-only despill strength
     triangulate: bool = False       # experimental: key against local foreground colour (motion blur)
+    key_mode: str = "diff"          # "diff": G - max(R,B); "dir": along the screen's measured chroma (task 5)
+    key_denoise: float = 0.0        # 0..1 temporal smoothing of the key on still pixels (task 5)
+    pha_solid_on_screen: float = 1.0  # 1: confident RVM forces opaque everywhere; 0: not where screen is behind (task 3)
+    despill_lum: float = 1.0        # brightness added back by the screen despill (task 3)
+    linear: str = "off"             # "off" | "unmix" (matte in gamma, unmix in linear) | "all" (key + unmix in linear) (task 4)
     keep_objects: bool = False      # experimental: keep non-green objects in front of the screen (props)
+    extent_close_px: int = 40       # closing radius (full-res px) so thin objects at the frame edge count as on-screen
     extent_decay: float = 0.0005    # per-frame fall of the screen-extent memory used by keep_objects (~30 s)
     motion_relax: float = 0.0       # experimental: relax the solid core where moving and RVM is unsure
     despill_mode: str = "screen"    # "screen" (screen-direction vs interior) or "limit" (G <= max(R,B))
@@ -125,6 +131,38 @@ class RVM:
         return self.out["pha"]
 
 
+def _s2l(x: torch.Tensor) -> torch.Tensor:
+    x = x.clamp(0, 1)
+    return torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def _l2s(x: torch.Tensor) -> torch.Tensor:
+    x = x.clamp(0, 1)
+    return torch.where(x <= 0.0031308, x * 12.92, 1.055 * x.clamp_min(1e-12) ** (1 / 2.4) - 0.055)
+
+
+def _screen_extent(seen: torch.Tensor, close_px: int) -> torch.Tensor:
+    """Where the screen is: pixels seen as screen, closed (fills thin objects and
+    seams), plus every region enclosed by screen (a static mug or prop in front
+    of it is never seen as screen, but it's surrounded by it). Regions touching
+    the frame edge that aren't screen (walls, the person) stay out."""
+    import cv2
+    m = seen.float()
+    if close_px > 0:
+        m = _erode(_dilate(m, close_px), close_px)
+    a = (m[0, 0] > 0.5).cpu().numpy().astype(np.uint8)
+    # flood the non-screen area from the border; anything not reached is enclosed
+    nonscreen = (1 - a).copy()
+    h, w = nonscreen.shape
+    pad = np.zeros((h + 2, w + 2), np.uint8)
+    pad[1:-1, 1:-1] = nonscreen
+    mask = np.zeros((h + 4, w + 4), np.uint8)
+    cv2.floodFill(pad, mask, (0, 0), 2)
+    enclosed = (pad[1:-1, 1:-1] == 1)
+    a = np.maximum(a, enclosed.astype(np.uint8))
+    return torch.from_numpy(a).to(seen.device).float()[None, None]
+
+
 def _dilate(m: torch.Tensor, px: int) -> torch.Tensor:
     if px <= 0:
         return m
@@ -185,6 +223,8 @@ class FusionKeyer:
         self.backg = None
         self.prev_s = None
         self.extent = None
+        self.prev_ck = None
+        self.prev_img = None
 
     @torch.no_grad()
     def __call__(self, bgr: np.ndarray | torch.Tensor):
@@ -242,11 +282,27 @@ class FusionKeyer:
         P = F.interpolate(P_s, size=(H, W), mode="bilinear", align_corners=False)
 
         # 4. Colour-difference key against the local screen colour (full res)
-        R, G, B = img[:, 0:1], img[:, 1:2], img[:, 2:3]
-        d_px = G - torch.maximum(R, B)
-        d_scr = (S[:, 1:2] - torch.maximum(S[:, 0:1], S[:, 2:3])).clamp_min(0.03)
+        kimg, kS = (_s2l(img), _s2l(S)) if p.linear == "all" else (img, S)
+        if p.key_mode == "dir":
+            # Along the screen's own chroma direction: uses R and B together, so
+            # the key signal is larger than G - max(R,B) (and works for blue).
+            s_dir = kS - kS.mean(1, keepdim=True)
+            u = s_dir / s_dir.norm(dim=1, keepdim=True).clamp_min(1e-4)
+            d_px = ((kimg - kimg.mean(1, keepdim=True)) * u).sum(1, keepdim=True)
+            d_scr = (s_dir * u).sum(1, keepdim=True).clamp_min(0.03)
+        else:
+            R, G, B = kimg[:, 0:1], kimg[:, 1:2], kimg[:, 2:3]
+            d_px = G - torch.maximum(R, B)
+            d_scr = (kS[:, 1:2] - torch.maximum(kS[:, 0:1], kS[:, 2:3])).clamp_min(0.03 if p.linear != "all" else 0.01)
         ck = 1 - d_px / d_scr
         ck = ((ck - p.key_black) / (p.key_white - p.key_black)).clamp(0, 1)
+        if p.key_denoise > 0:
+            # Smooth the key over time on still pixels only (sensor noise), so
+            # anything moving reacts at once.
+            if self.prev_ck is not None and self.prev_img is not None:
+                still = ((img - self.prev_img).abs().amax(1, keepdim=True) < 0.03).float()
+                ck = ck + still * p.key_denoise * (self.prev_ck - ck)
+            self.prev_ck, self.prev_img = ck, img
         # Triangulation against the local foreground colour: a motion-blurred
         # hand is a mix of skin and screen, and with a yellow-green screen the
         # mix keeps R >= G, so the difference key above calls it solid. Estimate
@@ -264,7 +320,16 @@ class FusionKeyer:
             trust = ((vv.sqrt() - 0.08) / 0.08).clamp(0, 1)
             ck = torch.minimum(ck, tri * trust + ck * (1 - trust))
         # Where there's no screen behind the edge, trust the AI matte instead.
-        ck = P * ck + (1 - P) * pha
+        # (keep_objects: "screen behind" means the screen's extent, which stays
+        # 1 under a prop; presence drops there and would hand the prop to RVM.)
+        ext = None
+        if p.keep_objects:
+            ext = _screen_extent(self.extent > 0.5, p.extent_close_px // s)
+            ext = F.interpolate(_blur(ext, 1.5), size=(H, W), mode="bilinear", align_corners=False)
+            Pk = torch.maximum(P, ext)
+            ck = Pk * ck + (1 - Pk) * pha
+        else:
+            ck = P * ck + (1 - P) * pha
 
         # 5. Fuse: solid core and confident RVM pixels are 1, outside near is 0
         soft = p.soft_px / s
@@ -282,6 +347,8 @@ class FusionKeyer:
         core_soft = F.interpolate(_blur(core, soft), size=(H, W), mode="bilinear", align_corners=False)
         near_soft = F.interpolate(_blur(near, soft), size=(H, W), mode="bilinear", align_corners=False)
         pha_solid = ((pha - p.pha_solid) / (1 - p.pha_solid)).clamp(0, 1)
+        if p.pha_solid_on_screen < 1:
+            pha_solid = pha_solid * (1 - P * (1 - p.pha_solid_on_screen))
         # Outer limit: normally "near the person" (RVM only finds people). Where
         # there's clearly a green screen behind, the colour key is trustworthy on
         # its own, so let it keep props too (a clapperboard, a product held up).
@@ -289,8 +356,6 @@ class FusionKeyer:
         if p.keep_objects:
             # Screen extent closed a little (fills thin gaps like tape seams) so
             # the colour key decides wherever screen has recently been seen.
-            ext = _erode(_dilate((self.extent > 0.5).float(), 3), 3)
-            ext = F.interpolate(_blur(ext, 1.5), size=(H, W), mode="bilinear", align_corners=False)
             limit = torch.maximum(limit, ext)
         alpha = torch.minimum(torch.maximum(torch.maximum(ck, core_soft), pha_solid), limit)
 
@@ -301,7 +366,14 @@ class FusionKeyer:
         #    as neutral brightness so hair doesn't darken.
         # (without a screen, unmix against the general background model instead,
         # so motion-blurred hands over a wall don't carry the wall's colour)
-        fgp = ((img - (1 - alpha) * Bg) * (1 - P) + (img - (1 - alpha) * S) * P).clamp_min(0)
+        if p.linear in ("unmix", "all"):
+            # Light mixes linearly at the sensor: unmix there, then return a
+            # premultiplied gamma colour (what OBS's nonlinear-alpha path expects).
+            Cl, Sl, Bl = _s2l(img), _s2l(S), _s2l(Bg)
+            Fl = ((Cl - (1 - alpha) * Bl) * (1 - P) + (Cl - (1 - alpha) * Sl) * P) / alpha.clamp_min(1e-3)
+            fgp = (_l2s(Fl) * alpha).clamp_min(0)
+        else:
+            fgp = ((img - (1 - alpha) * Bg) * (1 - P) + (img - (1 - alpha) * S) * P).clamp_min(0)
         # The screen estimate is often a little too bright right next to the
         # body (contact shadow), which over-subtracts and leaves a dark rim.
         # Keep at least the brightness a plain premultiply would give.
@@ -348,7 +420,7 @@ class FusionKeyer:
         excess = (proj - ref - p.spill_margin).clamp_min(0) * spill_w
         Fn = Fc - excess * s_hat
         lum_lost = ((Fc - Fn) * lw).sum(1, keepdim=True)
-        Fn = (Fn + lum_lost).clamp(0, 1)
+        Fn = (Fn + lum_lost * p.despill_lum).clamp(0, 1)
         return Fn * alpha
 
 

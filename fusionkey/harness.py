@@ -130,10 +130,25 @@ def score(params: Params, refs, frames=24, warm=12, seed=0, **dmg):
 
 VARIANTS = {
     "default": {},
+    # task 3
     "edge_lum=0": dict(edge_lum=0.0),
+    "despill_lum=0": dict(despill_lum=0.0),
+    "edge_lum=0,despill_lum=0": dict(edge_lum=0.0, despill_lum=0.0),
+    "pha_solid_on_screen=0": dict(pha_solid_on_screen=0.0),
     "despill=limit": dict(despill_mode="limit"),
-    "pha_solid=0.97": dict(pha_solid=0.97),
+    # task 4
+    "linear=unmix": dict(linear="unmix"),
+    "linear=all": dict(linear="all", green_min=0.015, edge_lum=0.0),
+    # task 5
+    "key=dir": dict(key_mode="dir"),
+    "key_denoise=0.5": dict(key_denoise=0.5),
+    "key=dir,denoise=0.5": dict(key_mode="dir", key_denoise=0.5),
+    # task 2
     "keep_objects": dict(keep_objects=True),
+    # error decomposition: the eroded core forces 0.143 of the 0.19 edge error
+    "core_px=24": dict(core_px=24),
+    "core_px=40": dict(core_px=40),
+    "core_px=40,pha_solid_on_screen=0": dict(core_px=40, pha_solid_on_screen=0.0),
 }
 
 
