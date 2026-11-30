@@ -24,6 +24,12 @@ from .keyer import FusionKeyer, Params
 from .shm import ShmWriter
 
 
+def _die_with_parent():
+    import ctypes
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+
+
 class FrameSource:
     """Reads raw BGR frames from ffmpeg in a thread, keeping only the newest."""
 
@@ -39,7 +45,10 @@ class FrameSource:
         cmd += ["-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
         cmd.insert(1, "-nostdin")
         # Own session: Ctrl+C goes to us only, and we stop ffmpeg cleanly.
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
+        # PDEATHSIG: if we're killed outright, the kernel stops ffmpeg too, so
+        # the camera is never left held by an orphan.
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, start_new_session=True,
+                                     preexec_fn=_die_with_parent)
         self.size = w * h * 3
         self.cond = threading.Condition()
         self.frame: np.ndarray | None = None
@@ -72,7 +81,7 @@ class FrameSource:
                 self.count += 1
                 self.cond.notify_all()
 
-    def get(self, timeout=2.0) -> np.ndarray | None:
+    def get(self, timeout=0.25) -> np.ndarray | None:
         with self.cond:
             if self.frame is None:
                 self.cond.wait(timeout)

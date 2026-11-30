@@ -47,6 +47,6 @@ if [[ "${1:-}" != "--no-install" ]]; then
     DEST="$HOME/.config/obs-studio/plugins/fusionkey"
     mkdir -p "$DEST/bin/64bit" "$DEST/data/locale"
     install -m 0644 "$BUILD/fusionkey.so" "$DEST/bin/64bit/fusionkey.so"
-    : > "$DEST/data/locale/en-US.ini"
+    echo "FusionKey=\"FusionKey\"" > "$DEST/data/locale/en-US.ini"
     echo "installed to $DEST (restart OBS to load it)"
 fi

@@ -14,7 +14,10 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,6 +38,18 @@ struct fk_source {
 	char name[128];
 	bool name_changed;
 
+	/* keyer process management (guarded by name_lock) */
+	bool auto_start;
+	char device[128];
+	char command[512];
+	bool keyer_config_changed;
+	volatile bool shown;
+	uint64_t hidden_since;
+	pid_t keyer_pid;
+	uint64_t next_start;
+	uint64_t backoff_ns;
+	uint64_t started_at;
+
 	/* mapping */
 	int fd;
 	void *map;
@@ -46,6 +61,124 @@ struct fk_source {
 	uint64_t last_frame_ns;
 	bool showing_blank;
 };
+
+/* ---- keyer process ---------------------------------------------------- */
+
+static void fk_default_command(char *out, size_t n)
+{
+	const char *home = getenv("HOME");
+	snprintf(out, n, "%s/.local/bin/fusionkey", home ? home : "");
+}
+
+static void fk_stop_keyer(struct fk_source *s)
+{
+	if (s->keyer_pid <= 0)
+		return;
+	pid_t pid = s->keyer_pid;
+	/* The keyer runs in its own process group; signal the whole group so its
+	 * ffmpeg camera reader goes too. */
+	kill(-pid, SIGTERM);
+	for (int i = 0; i < 100; i++) { /* up to 5 s */
+		if (waitpid(pid, NULL, WNOHANG) == pid) {
+			s->keyer_pid = 0;
+			blog_fk(LOG_INFO, "keyer stopped");
+			return;
+		}
+		os_sleep_ms(50);
+	}
+	kill(-pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	s->keyer_pid = 0;
+	blog_fk(LOG_WARNING, "keyer did not stop in time; killed");
+}
+
+static void fk_start_keyer(struct fk_source *s, const char *name)
+{
+	char command[512], device[128];
+	pthread_mutex_lock(&s->name_lock);
+	snprintf(command, sizeof(command), "%s", s->command);
+	snprintf(device, sizeof(device), "%s", s->device);
+	pthread_mutex_unlock(&s->name_lock);
+
+	if (access(command, X_OK) != 0) {
+		blog_fk(LOG_WARNING, "keyer not found at %s (run install.sh, or set the path in the source properties)",
+			command);
+		return;
+	}
+	char logdir[512], logpath[600];
+	const char *home = getenv("HOME");
+	snprintf(logdir, sizeof(logdir), "%s/.cache/fusionkey", home ? home : "/tmp");
+	os_mkdirs(logdir);
+	snprintf(logpath, sizeof(logpath), "%s/keyer.log", logdir);
+
+	pid_t parent = getpid();
+	pid_t pid = fork();
+	if (pid < 0) {
+		blog_fk(LOG_ERROR, "fork failed: %s", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		/* child: own process group, die with OBS, log to file */
+		setpgid(0, 0);
+		prctl(PR_SET_PDEATHSIG, SIGTERM);
+		if (getppid() != parent)
+			_exit(0);
+		int fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			close(fd);
+		}
+		int nul = open("/dev/null", O_RDONLY);
+		if (nul >= 0) {
+			dup2(nul, STDIN_FILENO);
+			close(nul);
+		}
+		execl(command, command, "--device", device, "--name", name, (char *)NULL);
+		_exit(127);
+	}
+	setpgid(pid, pid);
+	s->keyer_pid = pid;
+	s->started_at = os_gettime_ns();
+	blog_fk(LOG_INFO, "started keyer (pid %d): %s --device %s --name %s; log: %s", pid, command, device, name,
+		logpath);
+}
+
+/* Called from the reader thread: keep the keyer running while the source is
+ * shown, stop it a few seconds after it's hidden, restart it if it dies. */
+static void fk_manage_keyer(struct fk_source *s, const char *name, uint64_t now)
+{
+	pthread_mutex_lock(&s->name_lock);
+	bool auto_start = s->auto_start;
+	bool changed = s->keyer_config_changed;
+	s->keyer_config_changed = false;
+	pthread_mutex_unlock(&s->name_lock);
+
+	if (s->keyer_pid > 0) {
+		int status;
+		if (waitpid(s->keyer_pid, &status, WNOHANG) == s->keyer_pid) {
+			blog_fk(LOG_WARNING, "keyer exited (status %d); see ~/.cache/fusionkey/keyer.log", status);
+			s->keyer_pid = 0;
+			/* quick crash: back off (camera busy, missing GPU, ...) */
+			bool quick = now - s->started_at < 10000000000ULL;
+			s->backoff_ns = quick ? (s->backoff_ns ? s->backoff_ns * 2 : 2000000000ULL) : 0;
+			if (s->backoff_ns > 60000000000ULL)
+				s->backoff_ns = 60000000000ULL;
+			s->next_start = now + s->backoff_ns;
+		}
+	}
+
+	bool want = auto_start && (s->shown || now - s->hidden_since < 3000000000ULL);
+	if (changed && s->keyer_pid > 0) {
+		fk_stop_keyer(s); /* new camera / command: restart with the new settings */
+		s->backoff_ns = 0;
+		s->next_start = 0;
+	}
+	if (want && s->keyer_pid <= 0 && now >= s->next_start)
+		fk_start_keyer(s, name);
+	else if (!want && s->keyer_pid > 0)
+		fk_stop_keyer(s);
+}
 
 static void fk_unmap(struct fk_source *s)
 {
@@ -144,6 +277,8 @@ static void *fk_thread(void *data)
 		pthread_mutex_unlock(&s->name_lock);
 
 		uint64_t now = os_gettime_ns();
+		if (name[0])
+			fk_manage_keyer(s, name, now);
 		if (!s->hdr) {
 			if (now >= next_retry && !fk_map(s, name))
 				next_retry = now + 500000000ULL; /* 0.5 s */
@@ -172,6 +307,7 @@ static void *fk_thread(void *data)
 		}
 		os_sleep_ms(1);
 	}
+	fk_stop_keyer(s);
 	fk_unmap(s);
 	return NULL;
 }
@@ -192,8 +328,35 @@ static void fk_update(void *data, obs_data_t *settings)
 	if (strcmp(s->name, name) != 0) {
 		snprintf(s->name, sizeof(s->name), "%s", name);
 		s->name_changed = true;
+		s->keyer_config_changed = true;
 	}
+	const char *dev = obs_data_get_string(settings, "device");
+	const char *cmd = obs_data_get_string(settings, "command");
+	char def_cmd[512];
+	fk_default_command(def_cmd, sizeof(def_cmd));
+	if (!dev || !*dev)
+		dev = "/dev/video0";
+	if (!cmd || !*cmd)
+		cmd = def_cmd;
+	if (strcmp(s->device, dev) != 0 || strcmp(s->command, cmd) != 0)
+		s->keyer_config_changed = true;
+	snprintf(s->device, sizeof(s->device), "%s", dev);
+	snprintf(s->command, sizeof(s->command), "%s", cmd);
+	s->auto_start = obs_data_get_bool(settings, "auto_start");
 	pthread_mutex_unlock(&s->name_lock);
+}
+
+static void fk_show(void *data)
+{
+	struct fk_source *s = data;
+	s->shown = true;
+}
+
+static void fk_hide(void *data)
+{
+	struct fk_source *s = data;
+	s->hidden_since = os_gettime_ns();
+	s->shown = false;
 }
 
 static void *fk_create(obs_data_t *settings, obs_source_t *source)
@@ -225,16 +388,41 @@ static void fk_destroy(void *data)
 static void fk_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "shm_name", "fusionkey");
+	obs_data_set_default_bool(settings, "auto_start", true);
+	obs_data_set_default_string(settings, "device", "/dev/video0");
+	char cmd[512];
+	fk_default_command(cmd, sizeof(cmd));
+	obs_data_set_default_string(settings, "command", cmd);
 }
 
 static obs_properties_t *fk_properties(void *unused)
 {
 	UNUSED_PARAMETER(unused);
 	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_bool(props, "auto_start", "Start the keyer automatically while this source is shown");
+	obs_property_t *dev = obs_properties_add_list(props, "device", "Camera", OBS_COMBO_TYPE_EDITABLE,
+						      OBS_COMBO_FORMAT_STRING);
+	for (int i = 0; i < 16; i++) {
+		char path[32], namefile[96], label[160] = "";
+		snprintf(path, sizeof(path), "/dev/video%d", i);
+		if (access(path, F_OK) != 0)
+			continue;
+		snprintf(namefile, sizeof(namefile), "/sys/class/video4linux/video%d/name", i);
+		FILE *f = fopen(namefile, "r");
+		if (f) {
+			if (fgets(label, sizeof(label), f))
+				label[strcspn(label, "\n")] = 0;
+			fclose(f);
+		}
+		char item[200];
+		snprintf(item, sizeof(item), "%s (%s)", path, label[0] ? label : "camera");
+		obs_property_list_add_string(dev, item, path);
+	}
+	obs_properties_add_path(props, "command", "Keyer program", OBS_PATH_FILE, NULL, NULL);
 	obs_properties_add_text(props, "shm_name", "Keyer channel name", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(props, "help",
-				"Start the keyer first:  fusionkey  (it owns the camera, so remove or "
-				"disable the plain camera source in OBS).",
+				"The keyer needs the camera to itself: hide other sources using the same camera. "
+				"It stops a few seconds after this source is hidden. Log: ~/.cache/fusionkey/keyer.log",
 				OBS_TEXT_INFO);
 	return props;
 }
@@ -249,6 +437,8 @@ static struct obs_source_info fk_source_info = {
 	.update = fk_update,
 	.get_defaults = fk_defaults,
 	.get_properties = fk_properties,
+	.show = fk_show,
+	.hide = fk_hide,
 	.icon_type = OBS_ICON_TYPE_CAMERA,
 };
 

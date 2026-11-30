@@ -48,16 +48,19 @@ To remove it:
 ## Use
 
 1. Restart OBS so it loads the plugin.
-2. Hide or remove your plain camera source. The keyer needs exclusive access to the camera.
-3. Add a source: **FusionKey (AI green screen)**.
-4. Start the keyer:
+2. Hide or remove other sources that use the same camera. The keyer needs it to itself.
+3. Add a source: **FusionKey (AI green screen)**, and pick your camera in its properties.
 
-   ```bash
-   fusionkey                       # /dev/video0, 1920x1080 @ 60
-   fusionkey --device /dev/video2 --fps 30
-   ```
+That's it. The plugin starts the keyer while the source is shown (in preview or program) and stops it a few seconds after it's hidden, which frees the camera for other scenes.
+- It restarts the keyer if it crashes, waiting longer after each quick failure.
+- If OBS dies, the kernel ends the keyer too.
+- The keyer's output goes to `~/.cache/fusionkey/keyer.log`.
 
-If the keyer stops, the source goes transparent after 2 seconds, and it reconnects on its own when the keyer starts again.
+To run the keyer by hand instead, untick **Start the keyer automatically** and run:
+
+```bash
+fusionkey --device /dev/video0
+```
 
 **Tip:** lock your camera's exposure and white balance. Auto exposure changes the screen's colour from frame to frame, and the screen model then has to keep catching up.
 
@@ -86,7 +89,7 @@ fusionkey --input footage/clip.mp4
 | `fusionkey/shm.py` | Shared-memory writer (protocol in `obs-plugin/fusionkey-shm.h`) |
 | `fusionkey/baseline.py` | Reproduction of the obs-backgroundremoval + Chroma Key chain |
 | `fusionkey/compare.py` | Side-by-side renders and stats |
-| `obs-plugin/` | The OBS source (C, about 250 lines), `build.sh`, and a headless test harness |
+| `obs-plugin/` | The OBS source (C): reads frames and manages the keyer process. Also `build.sh` and headless tests (`test_plugin.c`, `test_autostart.c`) |
 
 To run the plugin test without OBS, start it and then feed it frames:
 
