@@ -105,6 +105,43 @@ def to_bgra(fgp: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
     return (rgba[0].permute(1, 2, 0).clamp(0, 1) * 255 + 0.5).byte()
 
 
+class Control:
+    """Runtime switches written by the OBS source to /dev/shm/<name>.control.
+
+    The file holds `key=value` lines (currently just `passthrough=0|1`). It's
+    re-read at most every 0.2 s, so toggling in OBS takes effect immediately
+    without reloading the model.
+    """
+
+    def __init__(self, name: str, passthrough: bool):
+        self.path = Path(f"/dev/shm/{name}.control")
+        self.default_passthrough = passthrough
+        self.passthrough = passthrough
+        self._mtime = None
+        self._checked = 0.0
+
+    def poll(self) -> bool:
+        """Returns True if the passthrough state changed."""
+        now = time.monotonic()
+        if now - self._checked < 0.2:
+            return False
+        self._checked = now
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            new = self.default_passthrough
+            self._mtime = None
+        else:
+            if st.st_mtime_ns == self._mtime:
+                return False
+            self._mtime = st.st_mtime_ns
+            vals = dict(line.split("=", 1) for line in self.path.read_text().split() if "=" in line)
+            new = vals.get("passthrough", "0").strip() == "1"
+        changed = new != self.passthrough
+        self.passthrough = new
+        return changed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", default="/dev/video0", help="V4L2 camera (default /dev/video0)")
@@ -114,6 +151,8 @@ def main():
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--name", default="fusionkey", help="shared-memory channel (match the OBS source)")
     ap.add_argument("--snapshot", type=Path, help="write a PNG of the keyed output every 5 s (debugging)")
+    ap.add_argument("--passthrough", action="store_true",
+                    help="start with keying off (raw camera, opaque); /dev/shm/<name>.control overrides it")
     a = ap.parse_args()
 
     keyer = FusionKeyer(params=Params())
@@ -124,7 +163,11 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
-    print(f"FusionKey: {'file ' + str(a.input) if a.input else a.device} -> /dev/shm/{a.name}. Ctrl+C to stop.")
+    control = Control(a.name, a.passthrough)
+    control.poll()
+    raw_bgra = np.empty((a.height, a.width, 4), np.uint8)
+    print(f"FusionKey: {'file ' + str(a.input) if a.input else a.device} -> /dev/shm/{a.name}"
+          f"{' (passthrough)' if control.passthrough else ''}. Ctrl+C to stop.")
     n, t_proc, t_last = 0, 0.0, time.monotonic()
     last_snap = 0.0
     try:
@@ -135,16 +178,25 @@ def main():
                     print("source ended or camera unavailable (is OBS or another app using it?)")
                     break
                 continue
+            if control.poll():
+                print(f"passthrough {'on' if control.passthrough else 'off'}", flush=True)
+                if not control.passthrough:
+                    keyer.reset()  # stale screen model / RVM state from before the pause
             t0 = time.perf_counter()
-            fgp, alpha = keyer(frame)
-            pinned.copy_(to_bgra(fgp, alpha), non_blocking=True)
-            torch.cuda.current_stream().synchronize()
-            out.write(pinned.numpy(), time.monotonic_ns())
+            if control.passthrough:
+                cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA, dst=raw_bgra)  # alpha = 255
+                result = raw_bgra
+            else:
+                fgp, alpha = keyer(frame)
+                pinned.copy_(to_bgra(fgp, alpha), non_blocking=True)
+                torch.cuda.current_stream().synchronize()
+                result = pinned.numpy()
+            out.write(result, time.monotonic_ns())
             t_proc += time.perf_counter() - t0
             n += 1
             now = time.monotonic()
             if a.snapshot and now - last_snap > 5:
-                cv2.imwrite(str(a.snapshot), pinned.numpy())
+                cv2.imwrite(str(a.snapshot), result)
                 last_snap = now
             if now - t_last >= 5:
                 print(f"{n / (now - t_last):5.1f} fps  {t_proc / max(n, 1) * 1000:4.1f} ms/frame  "

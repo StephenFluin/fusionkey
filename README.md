@@ -56,6 +56,8 @@ That's it. The plugin starts the keyer while the source is shown (in preview or 
 - If OBS dies, the kernel ends the keyer too.
 - The keyer's output goes to `~/.cache/fusionkey/keyer.log`.
 
+**Pass through raw video (keying off)** in the source's properties switches the running keyer to the raw camera image, fully opaque, within a fraction of a second and without reloading the model. Untick it to key again. From the command line the same switch is `fusionkey --passthrough`, or write `passthrough=1` to `/dev/shm/fusionkey.control`.
+
 To run the keyer by hand instead, untick **Start the keyer automatically** and run:
 
 ```bash
@@ -89,7 +91,7 @@ fusionkey --input footage/clip.mp4
 | `fusionkey/shm.py` | Shared-memory writer (protocol in `obs-plugin/fusionkey-shm.h`) |
 | `fusionkey/baseline.py` | Reproduction of the obs-backgroundremoval + Chroma Key chain |
 | `fusionkey/compare.py` | Side-by-side renders and stats |
-| `obs-plugin/` | The OBS source (C): reads frames and manages the keyer process. Also `build.sh` and headless tests (`test_plugin.c`, `test_autostart.c`) |
+| `obs-plugin/` | The OBS source (C): reads frames and manages the keyer process. Also `build.sh` and headless tests (`test_plugin.c`, `test_autostart.c`, `test_passthrough.c`) |
 
 To run the plugin test without OBS, start it and then feed it frames:
 

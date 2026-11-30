@@ -318,9 +318,32 @@ static const char *fk_get_name(void *unused)
 	return "FusionKey (AI green screen)";
 }
 
+/* Runtime switches for the keyer: /dev/shm/<name>.control, `key=value` lines.
+ * Written atomically; the keyer re-reads it within 0.2 s. Keep in sync with
+ * fusionkey/live.py (Control). */
+static void fk_write_control(const char *name, bool passthrough)
+{
+	char path[192], tmp[224];
+	snprintf(path, sizeof(path), "/dev/shm/%s.control", name);
+	snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+	FILE *f = fopen(tmp, "w");
+	if (!f) {
+		blog_fk(LOG_WARNING, "can't write %s: %s", tmp, strerror(errno));
+		return;
+	}
+	fprintf(f, "passthrough=%d\n", passthrough ? 1 : 0);
+	fclose(f);
+	if (rename(tmp, path) != 0)
+		blog_fk(LOG_WARNING, "can't write %s: %s", path, strerror(errno));
+}
+
 static void fk_update(void *data, obs_data_t *settings)
 {
 	struct fk_source *s = data;
+	{
+		const char *n = obs_data_get_string(settings, "shm_name");
+		fk_write_control(n && *n ? n : "fusionkey", obs_data_get_bool(settings, "passthrough"));
+	}
 	const char *name = obs_data_get_string(settings, "shm_name");
 	pthread_mutex_lock(&s->name_lock);
 	if (!name || !*name)
@@ -389,6 +412,7 @@ static void fk_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "shm_name", "fusionkey");
 	obs_data_set_default_bool(settings, "auto_start", true);
+	obs_data_set_default_bool(settings, "passthrough", false);
 	obs_data_set_default_string(settings, "device", "/dev/video0");
 	char cmd[512];
 	fk_default_command(cmd, sizeof(cmd));
@@ -399,6 +423,7 @@ static obs_properties_t *fk_properties(void *unused)
 {
 	UNUSED_PARAMETER(unused);
 	obs_properties_t *props = obs_properties_create();
+	obs_properties_add_bool(props, "passthrough", "Pass through raw video (keying off)");
 	obs_properties_add_bool(props, "auto_start", "Start the keyer automatically while this source is shown");
 	obs_property_t *dev = obs_properties_add_list(props, "device", "Camera", OBS_COMBO_TYPE_EDITABLE,
 						      OBS_COMBO_FORMAT_STRING);
