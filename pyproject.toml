@@ -1,0 +1,19 @@
+[project]
+name = "fusionkey"
+version = "0.1.0"
+description = "Green screen keyer that fuses AI matting with a per-pixel screen model"
+requires-python = ">=3.11"
+dependencies = [
+    "torch==2.8.0",
+    "onnxruntime-gpu==1.23.2",
+    "opencv-python-headless",
+    "numpy",
+]
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch" }

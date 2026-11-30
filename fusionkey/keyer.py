@@ -1,0 +1,207 @@
+"""FusionKey: AI matting fused with a per-pixel screen model.
+
+Pipeline (all on the GPU, one frame at a time):
+
+1. RVM (Robust Video Matting) at full resolution gives a soft person alpha.
+   From it we build a trimap: a solid core, a "near" region, and an edge band.
+2. Screen model: the local colour of the green screen at every pixel, filled
+   in from pixels the AI calls background (push-pull pyramid) and smoothed over
+   time, so it remembers the screen behind you and tracks lighting drift.
+3. In the edge band only, alpha comes from a colour-difference key measured
+   against the LOCAL screen colour (hair strands, motion blur). The core is
+   solid whatever colour you wear; everything outside "near" is removed.
+4. Unmix: foreground = pixel - (1 - alpha) * local screen colour, then a
+   band-only despill so clothing in the core keeps its colour.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
+
+
+@dataclass
+class Params:
+    downsample_ratio: float = 0.25  # RVM internal resolution (0.25 of 1080p)
+    model_scale: int = 4            # trimap/screen-model work at 1/4 res
+    core_px: int = 10               # erode RVM fg by this much for the solid core
+    near_px: int = 48               # dilate RVM fg by this much for the outer limit (wisps live here)
+    spill_px: int = 40              # despill fades out this far inside the outline
+    soft_px: float = 3.0            # softness of the core/near limits
+    pha_solid: float = 0.85         # RVM alpha above this counts as solid
+    key_black: float = 0.08         # colour-key clip levels
+    key_white: float = 0.80
+    screen_ema: float = 0.15        # screen model update rate where visible
+    despill: float = 1.0            # band-only despill strength
+    green_min: float = 0.04         # min (G - max(R,B)) for a pixel to count as screen
+
+
+class RVM:
+    """RVM MobileNetV3 through ONNX Runtime CUDA, with recurrent state."""
+
+    def __init__(self, device: torch.device):
+        import onnxruntime as ort
+
+        ort.preload_dlls()
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        self.sess = ort.InferenceSession(
+            str(MODEL_DIR / "rvm_mobilenetv3_fp32.onnx"), so,
+            providers=[("CUDAExecutionProvider", {"device_id": device.index or 0}), "CPUExecutionProvider"],
+        )
+        self.device = device
+        self.rec: list[torch.Tensor] | None = None
+
+    def reset(self):
+        self.rec = None
+
+    def __call__(self, src: torch.Tensor, ratio: float) -> torch.Tensor:
+        """src: 1x3xHxW float32 RGB 0..1 on GPU. Returns 1x1xHxW alpha."""
+        b = self.sess.io_binding()
+        src = src.contiguous()
+        b.bind_input("src", "cuda", self.device.index or 0, np.float32, list(src.shape), src.data_ptr())
+        rec = self.rec or [torch.zeros(1, 1, 1, 1, device=self.device)] * 4
+        rec = [r.contiguous() for r in rec]
+        for i, r in enumerate(rec):
+            b.bind_input(f"r{i + 1}i", "cuda", self.device.index or 0, np.float32, list(r.shape), r.data_ptr())
+        dr = np.array([ratio], np.float32)
+        b.bind_cpu_input("downsample_ratio", dr)
+        for name in ("fgr", "pha", "r1o", "r2o", "r3o", "r4o"):
+            b.bind_output(name, "cuda", self.device.index or 0)
+        self.sess.run_with_iobinding(b)
+        outs = b.get_outputs()
+        tens = [torch.from_dlpack(o.to_dlpack()) if hasattr(o, "to_dlpack") else
+                torch.as_tensor(o.numpy(), device=self.device) for o in outs]
+        self.rec = [t.clone() for t in tens[2:]]
+        return tens[1].clone()
+
+
+def _dilate(m: torch.Tensor, px: int) -> torch.Tensor:
+    if px <= 0:
+        return m
+    k = 2 * px + 1
+    return F.max_pool2d(m, k, stride=1, padding=px)
+
+
+def _erode(m: torch.Tensor, px: int) -> torch.Tensor:
+    return 1 - _dilate(1 - m, px)
+
+
+def _blur(m: torch.Tensor, sigma: float) -> torch.Tensor:
+    if sigma <= 0:
+        return m
+    r = max(1, int(3 * sigma))
+    x = torch.arange(-r, r + 1, device=m.device, dtype=m.dtype)
+    g = torch.exp(-(x * x) / (2 * sigma * sigma))
+    g = g / g.sum()
+    c = m.shape[1]
+    m = F.conv2d(F.pad(m, (r, r, 0, 0), mode="replicate"), g.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)
+    m = F.conv2d(F.pad(m, (0, 0, r, r), mode="replicate"), g.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)
+    return m
+
+
+def push_pull(color: torch.Tensor, weight: torch.Tensor, levels: int = 7) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fill holes (weight 0) in `color` from surrounding weighted pixels.
+
+    Returns the filled colour and a confidence map (local data density)."""
+    pyr = [(color * weight, weight)]
+    for _ in range(levels):
+        cw, w = pyr[-1]
+        if min(cw.shape[-2:]) < 4:
+            break
+        pyr.append((F.avg_pool2d(cw, 2, ceil_mode=True), F.avg_pool2d(w, 2, ceil_mode=True)))
+    cw, w = pyr[-1]
+    est = cw / w.clamp_min(1e-6)
+    for cw, w in reversed(pyr[:-1]):
+        up = F.interpolate(est, size=cw.shape[-2:], mode="bilinear", align_corners=False)
+        local = cw / w.clamp_min(1e-6)
+        a = (w * 4).clamp(0, 1)  # trust local data where there is enough of it
+        est = a * local + (1 - a) * up
+    conf = (pyr[0][1] * 1.0)
+    return est, conf
+
+
+class FusionKeyer:
+    def __init__(self, device: str = "cuda", params: Params | None = None):
+        self.device = torch.device(device)
+        self.p = params or Params()
+        self.rvm = RVM(self.device)
+        self.screen: torch.Tensor | None = None  # 1x3xhxw at model scale
+        self.debug: dict[str, torch.Tensor] = {}
+
+    def reset(self):
+        self.rvm.reset()
+        self.screen = None
+
+    @torch.no_grad()
+    def __call__(self, bgr: np.ndarray | torch.Tensor):
+        """bgr: HxWx3 uint8. Returns (premultiplied RGB 1x3xHxW float, alpha 1x1xHxW)."""
+        p = self.p
+        if isinstance(bgr, np.ndarray):
+            bgr = torch.from_numpy(bgr).to(self.device, non_blocking=True)
+        img = bgr.flip(-1).permute(2, 0, 1)[None].float() / 255.0  # 1x3xHxW RGB
+        H, W = img.shape[-2:]
+
+        # 1. AI alpha
+        pha = self.rvm(img, p.downsample_ratio)
+
+        # 2. Trimap at model scale
+        s = p.model_scale
+        h, w = H // s, W // s
+        pha_s = F.interpolate(pha, size=(h, w), mode="area")
+        fg = (pha_s > 0.5).float()
+        core = _erode(fg, max(1, p.core_px // s))
+        near = _dilate(fg, max(1, p.near_px // s))
+
+        # 3. Screen model from confident, green-looking background pixels
+        img_s = F.interpolate(img, size=(h, w), mode="area")
+        r, g, b = img_s[:, 0:1], img_s[:, 1:2], img_s[:, 2:3]
+        greenness = g - torch.maximum(r, b)
+        bg_w = (1 - _dilate((pha_s > 0.02).float(), max(1, 6 // s))) * (greenness > p.green_min).float()
+        filled, conf = push_pull(img_s, bg_w)
+        if self.screen is None:
+            self.screen = filled
+        else:
+            k = p.screen_ema * _blur(conf, 2.0).clamp(0, 1)
+            self.screen = self.screen + k * (filled - self.screen)
+        S = F.interpolate(self.screen, size=(H, W), mode="bilinear", align_corners=False)
+
+        # 4. Colour-difference key against the local screen colour (full res)
+        R, G, B = img[:, 0:1], img[:, 1:2], img[:, 2:3]
+        d_px = G - torch.maximum(R, B)
+        d_scr = (S[:, 1:2] - torch.maximum(S[:, 0:1], S[:, 2:3])).clamp_min(0.03)
+        ck = 1 - d_px / d_scr
+        ck = ((ck - p.key_black) / (p.key_white - p.key_black)).clamp(0, 1)
+
+        # 5. Fuse: solid core and confident RVM pixels are 1, outside near is 0
+        soft = p.soft_px / s
+        core_soft = F.interpolate(_blur(core, soft), size=(H, W), mode="bilinear", align_corners=False)
+        near_soft = F.interpolate(_blur(near, soft), size=(H, W), mode="bilinear", align_corners=False)
+        pha_solid = ((pha - p.pha_solid) / (1 - p.pha_solid)).clamp(0, 1)
+        alpha = torch.minimum(torch.maximum(torch.maximum(ck, core_soft), pha_solid), near_soft)
+
+        # 6. Unmix against the local screen (removes screen colour mixed into
+        #    edge pixels), then a G <= max(R,B) limit despill for bounce spill
+        #    that fades out with distance from the outline, so clothing deep
+        #    inside the silhouette keeps its colour. Removed green comes back
+        #    as neutral brightness so hair doesn't darken.
+        fgp = (img - (1 - alpha) * S).clamp_min(0)  # premultiplied foreground
+        deep = _blur(_erode(fg, max(1, p.spill_px // s)), max(1.0, p.spill_px / s / 2))
+        spill_w = (1 - F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)) * p.despill
+        fr, fgg, fb = fgp[:, 0:1], fgp[:, 1:2], fgp[:, 2:3]
+        removed = spill_w * (fgg - torch.maximum(fr, fb)).clamp_min(0)
+        fgp = torch.cat([fr, fgg - removed, fb], 1) + removed * 0.3
+        fgp = torch.minimum(fgp, alpha)  # keep premultiplied values valid
+
+        self.debug = dict(pha=pha, ck=ck, core=core_soft, near=near_soft, screen=S)
+        return fgp, alpha
+
+
+def composite(fgp: torch.Tensor, alpha: torch.Tensor, bg: torch.Tensor) -> np.ndarray:
+    out = fgp + (1 - alpha) * bg
+    return (out[0].permute(1, 2, 0).flip(-1).clamp(0, 1) * 255).byte().cpu().numpy()
