@@ -57,7 +57,10 @@ class FrameSource:
         # chroma (BGR) so the colour key has every pixel's colour at 1080p.
         self.fmt = "nv12" if args.camera_format == "nv12" else "bgr24"
         if self.fmt == "bgr24" and "-vf" in cmd:
+            # interpolate chroma (test clips are 4:2:0; live BGR3 is full-chroma)
             cmd[cmd.index("-vf") + 1] = f"scale={w}:{h}"
+            i = cmd.index("-vf")  # output option: must come after -i
+            cmd[i:i] = ["-sws_flags", "bicubic+full_chroma_int+accurate_rnd"]
         cmd += ["-an", "-f", "rawvideo", "-pix_fmt", self.fmt, "-"]
         cmd.insert(1, "-nostdin")
         # Own session: Ctrl+C goes to us only, and we stop ffmpeg cleanly.

@@ -19,7 +19,8 @@ import numpy as np
 import torch
 
 from .baseline import OBSBaseline
-from .keyer import FusionKeyer, composite
+from .keyer import FusionKeyer
+from .media import composite_obs, decode_frames, to_bgr8
 
 
 def test_background(h, w, device):
@@ -38,14 +39,7 @@ def frames(path: Path, max_frames: int | None):
         for _ in range(max_frames or 8):  # repeat a still so recurrent state settles
             yield im
         return
-    cap = cv2.VideoCapture(str(path))
-    n = 0
-    while True:
-        ok, im = cap.read()
-        if not ok or (max_frames and n >= max_frames):
-            break
-        n += 1
-        yield im
+    yield from decode_frames(path, max_frames)
 
 
 def main():
@@ -79,7 +73,7 @@ def main():
                 edge = ((alpha > 0.02) & (alpha < 0.98)) | ((prev[name] > 0.02) & (prev[name] < 0.98))
                 flicker[name].append(float((alpha - prev[name]).abs()[edge].mean()) if edge.any() else 0.0)
             prev[name] = alpha
-            outs[name] = (composite(fgp, alpha, bg), alpha)
+            outs[name] = (to_bgr8(composite_obs(fgp, alpha, bg)), alpha)
         tiles = []
         for name, (c, _) in outs.items():
             c = cv2.resize(c, (W // 2, H // 2), interpolation=cv2.INTER_AREA).copy()
