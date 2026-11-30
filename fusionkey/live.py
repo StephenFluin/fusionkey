@@ -188,6 +188,8 @@ def main():
                     help="start with keying off (raw camera, opaque); /dev/shm/<name>.control overrides it")
     ap.add_argument("--camera-format", default=None,
                     help="V4L2 pixel format to request (default: bgr24 = full-chroma BGR3 at 1080p, nv12 at 4K)")
+    ap.add_argument("--flip", choices=["auto", "none", "vertical"], default="auto",
+                    help="auto: flip BGR3 camera frames vertically (UVC cards send packed RGB bottom-up)")
     ap.add_argument("--mode", choices=["1080p60", "4k30"],
                     help="shortcut for --width/--height/--fps (4k30 also selects NV12 from the camera)")
     a = ap.parse_args()
@@ -201,6 +203,7 @@ def main():
         # whatever the device happens to be set to blurs colour at hair edges.
         a.camera_format = "nv12" if a.width >= 2560 else "bgr24"
 
+    vflip = a.flip == "vertical" or (a.flip == "auto" and not a.input and a.camera_format == "bgr24")
     keyer = FusionKeyer(params=Params().for_height(a.height))
     out = ShmWriter(a.width, a.height, a.name)
     src = FrameSource(a)
@@ -231,6 +234,8 @@ def main():
             t0 = time.perf_counter()
             raw = torch.from_numpy(nv12).cuda(non_blocking=True)
             bgr = nv12_to_bgr(raw, a.height, a.width) if src.fmt == "nv12" else raw
+            if vflip:
+                bgr = bgr.flip(0)
             if control.passthrough:
                 pinned.copy_(torch.cat([bgr, opaque], -1), non_blocking=True)  # alpha = 255
             else:
