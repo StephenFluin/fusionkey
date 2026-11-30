@@ -68,7 +68,13 @@ fusionkey --device /dev/video0
 
 Frames are shown as soon as they arrive (OBS's async buffering is off), and the keyer logs its own frame-in to frame-out time, about 5.5 ms at 1080p.
 
-**Tip:** lock your camera's exposure and white balance. Auto exposure changes the screen's colour from frame to frame, and the screen model then has to keep catching up.
+## Getting the best key (camera and screen)
+
+These matter more than any setting in the code:
+
+- **Lock exposure and white balance.** Auto exposure changes the screen's colour from frame to frame, and the screen model then has to keep catching up.
+- **Use a 1/100–1/200 s shutter** (at 60 fps, 1/120 or faster). Motion blur turns fast hands into a mix of skin and screen that no keyer separates well. The experimental motion-blur options only partly make up for a 1/60 shutter.
+- **Make the screen more saturated, light it evenly, and keep camera gain low.** The key signal is how much greener the screen is than everything else. On the development setup, G − max(R,B) on the screen is only 0.13–0.22 of full scale, with sensor noise around 0.005 per frame. That is roughly 2–4% alpha noise before the clip levels hide it. A brighter, cleaner green raises that ceiling more than any code change can.
 
 ## Comparing against your current setup
 
@@ -117,6 +123,41 @@ The knobs live in `Params` in `fusionkey/keyer.py`:
 | `key_black` / `key_white` | Clip levels of the colour key |
 | `spill_px` | How deep inside your outline despill still acts |
 | `screen_ema` | How fast the screen model follows lighting changes |
+| `keep_objects` | Keep non-green objects in front of the screen, not just people (experimental, off) |
+| `edge_lum` / `despill_lum` | Brightness added back after unmixing and after despill. Setting both to 0 removes a pale rim on dark backgrounds (under review) |
+| `key_denoise` | Temporal smoothing of the key on still pixels; halves edge flicker (experimental, off) |
+| `despill_mode`, `key_mode`, `linear`, `pha_solid_on_screen`, `triangulate`, `motion_relax` | Experiments; see the comments in `keyer.py` |
+
+## Limitations
+
+- **NVIDIA GPU only.** It uses PyTorch CUDA and ONNX Runtime's CUDA provider. AMD and Intel aren't wired up.
+- **Native OBS on Linux.** `build.sh` links the system libobs, found via `ldconfig` or the usual Debian, Fedora and Arch paths. The **Flatpak** OBS is expected not to work (its sandbox can't see the host keyer or `/dev/shm` the same way); this is untested.
+- **The keyer owns the camera.** Other OBS sources can't use the same V4L2 device while the FusionKey source is shown.
+- **Tuning isn't in the OBS UI.** The `Params` in `fusionkey/keyer.py` were set on one person, one screen and one camera. Expect to adjust them for yours.
+- **People only by default.** Objects in front of the screen (a mug, a mic arm, a prop you hold up) are removed unless they're attached to you. `keep_objects=True` (experimental) keeps them wherever the screen is behind them. As a side effect, the screen's own frame, stands and tape then show.
+- **Fast motion.** Motion-blurred hands can keep a green cast and occasionally get blocky holes. See the shutter advice above.
+
+## Related work
+
+No free realtime tool on Linux was found that combines an AI matte with an automatically estimated per-pixel screen colour. The closest:
+
+- **Halsu HybridKeyer:** Windows only, needs a manually captured empty-screen image, no AI matte.
+- **Enhanced Hybrid Keyer:** an obs-shaderfilter shader; untested on Linux.
+- **obs-advanced-masks "Super Key":** a single global key colour.
+- **obs-backgroundremoval:** AI only, with mattes of 320 px or less and no green-screen mode.
+- **CorridorKey OBS ports:** excellent quality, but the weights are non-commercial and it doesn't run in realtime.
+- **Zapmatte:** offline.
+
+## Evaluating changes
+
+- `python -m fusionkey.harness` scores the keyer against reference mattes. It composites a reference foreground and alpha over the real screen in linear light, adds contact shadow, green spill, sensor noise and optional 4:2:2, then reports:
+  - edge-band alpha error
+  - foreground colour error
+  - rim brightness and leftover green
+  - flicker on still frames
+
+  The references are CorridorKey run offline on a few frames of your own screen (put `src4.mkv` and `ck4.mov` in `footage/gt/`). They're a strong model's output, not true ground truth.
+- `python -m fusionkey.compare` renders side by side. Test clips are decoded with interpolated chroma (`-sws_flags bicubic+full_chroma_int+accurate_rnd`, after `-i`) and composited the way OBS 32.1 draws an async frame: premultiply in gamma, then blend in linear light.
 
 ## Licences
 
