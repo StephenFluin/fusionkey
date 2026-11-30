@@ -38,7 +38,9 @@ class Params:
     key_white: float = 0.80
     screen_ema: float = 0.15        # screen model update rate where visible
     despill: float = 1.0            # band-only despill strength
-    edge_lum: float = 1.0           # restore brightness lost when unmixing (fixes dark rims)
+    despill_mode: str = "screen"    # "screen" (screen-direction vs interior) or "limit" (G <= max(R,B))
+    spill_margin: float = 0.01      # chroma excess over the interior tolerated before despill
+    edge_lum: float = 1.0          # restore brightness lost when unmixing (fixes dark rims)
     green_min: float = 0.04         # min (G - max(R,B)) for a pixel to count as screen
 
 
@@ -244,15 +246,47 @@ class FusionKeyer:
         lum_plain = (img * alpha * lw).sum(1, keepdim=True)
         lum_unmix = (fgp * lw).sum(1, keepdim=True)
         fgp = fgp + (lum_plain - lum_unmix).clamp_min(0) * p.edge_lum
-        deep = _blur(_erode(fg, max(1, p.spill_px // s)), max(1.0, p.spill_px / s / 2))
+        deep_mask = _erode(fg, max(1, p.spill_px // s))
+        deep = _blur(deep_mask, max(1.0, p.spill_px / s / 2))
         spill_w = (1 - F.interpolate(deep, size=(H, W), mode="bilinear", align_corners=False)) * p.despill * P
-        fr, fgg, fb = fgp[:, 0:1], fgp[:, 1:2], fgp[:, 2:3]
-        removed = spill_w * (fgg - torch.maximum(fr, fb)).clamp_min(0)
-        fgp = torch.cat([fr, fgg - removed, fb], 1) + removed * 0.3
+        if p.despill_mode == "screen":
+            fgp = self._despill_screen(fgp, alpha, S, deep_mask, spill_w, lw, H, W)
+        else:
+            fr, fgg, fb = fgp[:, 0:1], fgp[:, 1:2], fgp[:, 2:3]
+            removed = spill_w * (fgg - torch.maximum(fr, fb)).clamp_min(0)
+            fgp = torch.cat([fr, fgg - removed, fb], 1) + removed * 0.3
         fgp = torch.minimum(fgp, alpha)  # keep premultiplied values valid
 
         self.debug = dict(pha=pha, ck=ck, core=core_soft, near=near_soft, screen=S, presence=P)
         return fgp, alpha
+
+    def _despill_screen(self, fgp, alpha, S, deep_mask, spill_w, lw, H, W):
+        """Remove screen-coloured light along the screen's own chroma direction.
+
+        A yellow-green screen lifts red *and* green, so a G <= max(R,B) limit
+        misses it (hair turns olive). Here spill is measured as how far a
+        pixel's chroma points toward the screen's chroma, and only the excess
+        over the person's own colour just inside the silhouette is removed.
+        Clothing that is green-ish all the way through (a teal shirt) matches
+        its interior and is left alone; hair edges lit by the screen are not.
+        Lost brightness comes back as neutral grey.
+        """
+        p = self.p
+        s = p.model_scale
+        Fc = fgp / alpha.clamp_min(1e-3)                      # straight colour
+        c_dir = Fc - Fc.mean(1, keepdim=True)
+        s_dir = S - S.mean(1, keepdim=True)
+        s_hat = s_dir / s_dir.norm(dim=1, keepdim=True).clamp_min(1e-4)
+        proj = (c_dir * s_hat).sum(1, keepdim=True)           # spill-direction chroma
+        # Reference: the same measure from the solid interior nearby.
+        proj_s = F.interpolate(proj, size=deep_mask.shape[-2:], mode="area")
+        ref_s, _ = push_pull(proj_s, deep_mask)
+        ref = F.interpolate(_blur(ref_s, 2.0), size=(H, W), mode="bilinear", align_corners=False)
+        excess = (proj - ref - p.spill_margin).clamp_min(0) * spill_w
+        Fn = Fc - excess * s_hat
+        lum_lost = ((Fc - Fn) * lw).sum(1, keepdim=True)
+        Fn = (Fn + lum_lost).clamp(0, 1)
+        return Fn * alpha
 
 
 def composite(fgp: torch.Tensor, alpha: torch.Tensor, bg: torch.Tensor) -> np.ndarray:
