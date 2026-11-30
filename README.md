@@ -124,8 +124,8 @@ The knobs live in `Params` in `fusionkey/keyer.py`:
 | `spill_px` | How deep inside your outline despill still acts |
 | `screen_ema` | How fast the screen model follows lighting changes |
 | `keep_objects` | Keep non-green objects in front of the screen, not just people (experimental, off) |
-| `edge_lum` / `despill_lum` | Brightness added back after unmixing and after despill. Setting both to 0 removes a pale rim on dark backgrounds (under review) |
-| `key_denoise` | Temporal smoothing of the key on still pixels; halves edge flicker (experimental, off) |
+| `edge_lum` / `despill_lum` | Brightness added back after unmixing and after despill. Both default to 0 since 2026-11-30, which removes a pale rim on dark backgrounds; 1 restores the old look |
+| `key_denoise` | Temporal smoothing of the key on still pixels. The default of 0.5 halves edge flicker; 0 turns it off |
 | `despill_mode`, `key_mode`, `linear`, `pha_solid_on_screen`, `triangulate`, `motion_relax` | Experiments; see the comments in `keyer.py` |
 
 ## Limitations

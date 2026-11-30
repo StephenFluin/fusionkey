@@ -40,9 +40,9 @@ class Params:
     despill: float = 1.0            # band-only despill strength
     triangulate: bool = False       # experimental: key against local foreground colour (motion blur)
     key_mode: str = "diff"          # "diff": G - max(R,B); "dir": along the screen's measured chroma (task 5)
-    key_denoise: float = 0.0        # 0..1 temporal smoothing of the key on still pixels (task 5)
+    key_denoise: float = 0.5        # 0..1 temporal smoothing of the key on still pixels (halves edge flicker)
     pha_solid_on_screen: float = 1.0  # 1: confident RVM forces opaque everywhere; 0: not where screen is behind (task 3)
-    despill_lum: float = 1.0        # brightness added back by the screen despill (task 3)
+    despill_lum: float = 0.0        # brightness added back by the screen despill (1 = old look; 0 avoids a pale rim)
     linear: str = "off"             # "off" | "unmix" (matte in gamma, unmix in linear) | "all" (key + unmix in linear) (task 4)
     keep_objects: bool = False      # experimental: keep non-green objects in front of the screen (props)
     extent_close_px: int = 40       # closing radius (full-res px) so thin objects at the frame edge count as on-screen
@@ -50,7 +50,7 @@ class Params:
     motion_relax: float = 0.0       # experimental: relax the solid core where moving and RVM is unsure
     despill_mode: str = "screen"    # "screen" (screen-direction vs interior) or "limit" (G <= max(R,B))
     spill_margin: float = 0.01      # chroma excess over the interior tolerated before despill
-    edge_lum: float = 1.0          # restore brightness lost when unmixing (fixes dark rims)
+    edge_lum: float = 0.0           # brightness restored after unmixing (1 = old look; it overshot into a pale rim)
     green_min: float = 0.04         # min (G - max(R,B)) for a pixel to count as screen
 
     def for_height(self, height: int) -> "Params":
