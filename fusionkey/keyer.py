@@ -45,41 +45,64 @@ class Params:
 class RVM:
     """RVM MobileNetV3 through ONNX Runtime CUDA, with recurrent state."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, model: str = "rvm_mobilenetv3_fp32.onnx"):
         import onnxruntime as ort
 
         ort.preload_dlls()
         so = ort.SessionOptions()
         so.log_severity_level = 3
         self.sess = ort.InferenceSession(
-            str(MODEL_DIR / "rvm_mobilenetv3_fp32.onnx"), so,
+            str(MODEL_DIR / model), so,
             providers=[("CUDAExecutionProvider", {"device_id": device.index or 0}), "CPUExecutionProvider"],
         )
         self.device = device
+        self.dev_id = device.index or 0
+        self.key = None   # (H, W, ratio) the buffers below were sized for
+        self.out: dict[str, torch.Tensor] = {}
         self.rec: list[torch.Tensor] | None = None
 
     def reset(self):
         self.rec = None
 
+    def _alloc(self, H: int, W: int, ratio: float):
+        """Learn output shapes with one CPU-bound run, then keep GPU buffers."""
+        z = np.zeros((1, 1, 1, 1), np.float32)
+        feed = dict(src=np.zeros((1, 3, H, W), np.float32), r1i=z, r2i=z, r3i=z, r4i=z,
+                    downsample_ratio=np.array([ratio], np.float32))
+        names = [o.name for o in self.sess.get_outputs()]
+        outs = self.sess.run(None, feed)
+        self.out = {n: torch.empty(o.shape, device=self.device) for n, o in zip(names, outs)}
+        # recurrent state ping-pong buffers
+        self.rec_bufs = [[torch.zeros(o.shape, device=self.device) for o in outs[2:]] for _ in range(2)]
+        self.key = (H, W, ratio)
+        self.rec = None
+
     def __call__(self, src: torch.Tensor, ratio: float) -> torch.Tensor:
-        """src: 1x3xHxW float32 RGB 0..1 on GPU. Returns 1x1xHxW alpha."""
-        b = self.sess.io_binding()
+        """src: 1x3xHxW float32 RGB 0..1 on GPU. Returns 1x1xHxW alpha (a view; copy if kept)."""
+        H, W = src.shape[-2:]
+        if self.key != (H, W, ratio):
+            self._alloc(H, W, ratio)
         src = src.contiguous()
-        b.bind_input("src", "cuda", self.device.index or 0, np.float32, list(src.shape), src.data_ptr())
-        rec = self.rec or [torch.zeros(1, 1, 1, 1, device=self.device)] * 4
-        rec = [r.contiguous() for r in rec]
-        for i, r in enumerate(rec):
-            b.bind_input(f"r{i + 1}i", "cuda", self.device.index or 0, np.float32, list(r.shape), r.data_ptr())
-        dr = np.array([ratio], np.float32)
-        b.bind_cpu_input("downsample_ratio", dr)
-        for name in ("fgr", "pha", "r1o", "r2o", "r3o", "r4o"):
-            b.bind_output(name, "cuda", self.device.index or 0)
+        b = self.sess.io_binding()
+        b.bind_input("src", "cuda", self.dev_id, np.float32, list(src.shape), src.data_ptr())
+        if self.rec is None:
+            rin = [torch.zeros(1, 1, 1, 1, device=self.device)] * 4
+            rout = self.rec_bufs[0]
+        else:
+            rin = self.rec
+            rout = self.rec_bufs[1] if rin is self.rec_bufs[0] else self.rec_bufs[0]
+        for i, r in enumerate(rin):
+            b.bind_input(f"r{i + 1}i", "cuda", self.dev_id, np.float32, list(r.shape), r.data_ptr())
+        b.bind_cpu_input("downsample_ratio", np.array([ratio], np.float32))
+        for name in ("fgr", "pha"):
+            t = self.out[name]
+            b.bind_output(name, "cuda", self.dev_id, np.float32, list(t.shape), t.data_ptr())
+        for i, t in enumerate(rout):
+            b.bind_output(f"r{i + 1}o", "cuda", self.dev_id, np.float32, list(t.shape), t.data_ptr())
+        torch.cuda.current_stream().synchronize()  # torch work producing src must be done
         self.sess.run_with_iobinding(b)
-        outs = b.get_outputs()
-        tens = [torch.from_dlpack(o.to_dlpack()) if hasattr(o, "to_dlpack") else
-                torch.as_tensor(o.numpy(), device=self.device) for o in outs]
-        self.rec = [t.clone() for t in tens[2:]]
-        return tens[1].clone()
+        self.rec = rout
+        return self.out["pha"]
 
 
 def _dilate(m: torch.Tensor, px: int) -> torch.Tensor:
